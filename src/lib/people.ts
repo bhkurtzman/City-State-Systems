@@ -155,6 +155,8 @@ export const OCCUPATION = {
   retired: 7,
   laborer: 8,
   teamster: 9,
+  teacher: 10,
+  headmaster: 11,
 } as const
 
 export const OCCUPATION_LABEL = [
@@ -168,6 +170,8 @@ export const OCCUPATION_LABEL = [
   "Retired",
   "Laborer",
   "Teamster",
+  "Teacher",
+  "Headmaster",
 ] as const
 
 /** A house someone lives in. The lowest id is the oldest, and that one sets the job. */
@@ -373,18 +377,25 @@ export type EducationCensus = {
   secondaryAdults: number
 }
 
-/** School rolls are not running yet, so enrolled students stay at zero. */
+/** Adults are 18 and older. A literate student is counted as enrolled in secondary. Any other student is counted as enrolled in primary. */
 export function educationCensus(people: People): EducationCensus {
   let adults = 0
   let literateAdults = 0
   let secondaryAdults = 0
+  let primaryStudents = 0
+  let secondaryStudents = 0
   for (let i = 0; i < people.age.length; i++) {
-    if (people.alive[i] === 0 || people.age[i] < MIN_ADULT_AGE) continue
+    if (people.alive[i] === 0) continue
+    if ((people.occupation?.[i] ?? OCCUPATION.idle) === OCCUPATION.student) {
+      if ((people.education[i] ?? 0) >= 1) secondaryStudents += 1
+      else primaryStudents += 1
+    }
+    if (people.age[i] < MIN_ADULT_AGE) continue
     adults += 1
     if (people.education[i] >= 1) literateAdults += 1
     if (people.education[i] >= 2) secondaryAdults += 1
   }
-  return { primaryStudents: 0, secondaryStudents: 0, adults, literateAdults, secondaryAdults }
+  return { primaryStudents, secondaryStudents, adults, literateAdults, secondaryAdults }
 }
 
 export type EconomyCensus = {
@@ -476,8 +487,14 @@ export function householdHomes(
  * The oldest house wins when the household owns more than one. Everyone else
  * is Idle under 18 and Unemployed at 18. A listed laborer whose house did not
  * give him a job is then a Laborer. A caravan hand in the same position is a Teamster.
+ * A schoolhouse hire in that position is a Teacher. A grammar school hire in that
+ * position is a Headmaster.
  */
 const NO_LABORERS: ReadonlySet<number> = new Set()
+
+export function householdHeads(people: People, homes: readonly HouseholdHome[]): Int32Array {
+  return residenceMap(people, ownersOf(homes))
+}
 
 export function assignOccupations(
   people: People,
@@ -485,6 +502,8 @@ export function assignOccupations(
   schools: SchoolSession = NO_SCHOOLS,
   laborers: ReadonlySet<number> = NO_LABORERS,
   teamsters: ReadonlySet<number> = NO_LABORERS,
+  teachers: ReadonlySet<number> = NO_LABORERS,
+  headmasters: ReadonlySet<number> = NO_LABORERS,
 ): People {
   const byOwner = new Map<number, { id: number; job: number }[]>()
   for (const home of homes) {
@@ -514,6 +533,8 @@ export function assignOccupations(
     else occupation[i] = people.age[i] < MIN_ADULT_AGE ? OCCUPATION.idle : OCCUPATION.unemployed
     if (laborers.has(i) && occupation[i] === OCCUPATION.unemployed) occupation[i] = OCCUPATION.laborer
     if (teamsters.has(i) && occupation[i] === OCCUPATION.unemployed) occupation[i] = OCCUPATION.teamster
+    if (teachers.has(i) && occupation[i] === OCCUPATION.unemployed) occupation[i] = OCCUPATION.teacher
+    if (headmasters.has(i) && occupation[i] === OCCUPATION.unemployed) occupation[i] = OCCUPATION.headmaster
   }
   return { ...people, occupation }
 }
@@ -1061,28 +1082,25 @@ const NO_SCHOOLS: SchoolSession = { primary: [], secondary: [] }
 
 /** Calendar months are 0 = January. School lets out in June. */
 const JUNE = 5
-/** Attendance is stored in tenths of a credit, so a poor year is 5 and a fine year is 12. */
+/** Attendance is stored in tenths of a credit. One year banks the school's quality as a percent of a credit. */
 const CREDIT_TENTHS = 10
-/** Primary pass bands: 2.5 credits, 3.1 credits, and 5.0 credits. */
-const PRIMARY_LIKELY = 25
-const PRIMARY_STEADY = 31
-const PRIMARY_SURE = 50
-/** A 17-year-old needs 3.0 secondary credits. An 18-year-old needs 2.0. */
-const EARLY_SECONDARY = 30
-const FINAL_SECONDARY = 20
-/** The age-18 multiplier stops rising after 6.0 credits. */
-const SECONDARY_CAP = 60
+/** Primary pass bands: 2.5 credits is 95%, and 3.0 credits is certain. */
+const PRIMARY_STEADY = 25
+const PRIMARY_SURE = 30
+/** A 17-year-old needs 0.4 secondary credits to sit the one exam. */
+const SECONDARY_GATE = 4
+/** Each tenth of a credit adds 1.5%, and that portion stops at 60%. */
+const SECONDARY_CREDIT = 0.015
+const SECONDARY_CREDIT_CAP = 0.6
 
 /**
  * Tenths of a credit for one finished year at this quality.
- * Quality 20 and below is half a year. From there it rises to 1.2 at quality 100.
+ * Quality is a percent of a full credit, so 50 banks 0.5 and 100 banks 1.
  */
 export function schoolYearTenths(quality: number): number {
-  if (!Number.isFinite(quality)) return 5
+  if (!Number.isFinite(quality)) return 0
   const q = Math.max(0, Math.min(100, quality))
-  if (q <= 20) return 5
-  const multiplier = 0.5 + (0.7 * (q - 20)) / 80
-  return Math.round(multiplier * CREDIT_TENTHS)
+  return Math.round((q / 100) * CREDIT_TENTHS)
 }
 
 /**
@@ -1093,8 +1111,8 @@ export function schoolYearTenths(quality: number): number {
  * or from the birthday the father is 65. A widow holds it until that son is 18.
  * Plots move with the purse when a land book was passed in. The dead stay in the
  * table, so spouse and parent ids keep working.
- * In June, enrolled students bank one quality-weighted school credit, then ages 12, 17,
- * and 18 sit their exams. An eldest son still at home, or a man who owns a plot, may marry.
+ * In June, enrolled students bank one quality-weighted school credit, then ages 12 and 17
+ * sit their exams. An eldest son still at home, or a man who owns a plot, may marry.
  * A bride's father may pay a dowry, leaving this year's supply bill in the purse.
  * Younger sons are seeded on the head's birthday, after the household has bought its supplies.
  * Living wives aged 18–45 may try for a child. A birth skips her for
@@ -2315,9 +2333,8 @@ function inheritTrait(motherScore: number, fatherScore: number, rng: () => numbe
 
 /**
  * June, after birthdays and deaths. Enrolled students bank one quality-weighted credit.
- * A student listed twice takes the first seat. Age 12 then rolls for level 1, age 17 for
- * an early level 2, and age 18 for level 2 if the early roll failed. A level already held
- * is left alone. Each exam has its own draw, so one result does not move the next.
+ * A student listed twice takes the first seat. Age 12 then rolls for level 1, and age 17
+ * rolls once for level 2. A level already held is left alone. Each exam has its own draw.
  */
 function resolveJuneSchooling(
   age: Uint8Array,
@@ -2342,12 +2359,9 @@ function resolveJuneSchooling(
     if (age[i] === 12 && held[i] < 1) {
       const chance = primaryChance(intellect[i], willpower[i], parent, primaryYears[i])
       if (passedExam(chance, seed, year, i, "primary")) education[i] = 1
-    } else if (age[i] === 17 && held[i] === 1 && (secondaryYears[i] >= EARLY_SECONDARY || parent >= 3)) {
-      const chance = earlySecondaryChance(intellect[i], willpower[i], parent, secondaryYears[i])
-      if (passedExam(chance, seed, year, i, "early")) education[i] = 2
-    } else if (age[i] === 18 && held[i] === 1 && secondaryYears[i] >= FINAL_SECONDARY) {
-      const chance = finalSecondaryChance(intellect[i], willpower[i], parent, secondaryYears[i])
-      if (passedExam(chance, seed, year, i, "final")) education[i] = 2
+    } else if (age[i] === 17 && held[i] === 1) {
+      const chance = secondaryChance(intellect[i], willpower[i], parentEducation(mother[i], held), parentEducation(father[i], held), secondaryYears[i])
+      if (passedExam(chance, seed, year, i, "secondary")) education[i] = 2
     }
   }
 }
@@ -2372,34 +2386,32 @@ function parentEducation(parent: number, education: Uint8Array): number {
   return education[parent]
 }
 
-/** Level 1 from schooling, or from intellect, willpower, parents, and whatever credit is under 2.5. */
+/** Level 1 from schooling. At 3.0 credits the exam is certain, and at 2.5 it is 95%. Under that, intellect, willpower, parents, and the remaining credit add. */
 function primaryChance(intellect: number, willpower: number, parent: number, tenths: number): number {
   if (tenths >= PRIMARY_SURE) return 1
   if (tenths >= PRIMARY_STEADY) return 0.95
-  if (tenths >= PRIMARY_LIKELY) return 0.9
-  let chance = traitBonus(intellect, 0, 0.3, 0.6) + traitBonus(willpower, 0, 0.1, 0.2)
+  let chance = traitBonus(intellect, 0, 0.1, 0.3) + traitBonus(willpower, 0, 0.05, 0.1)
   if (parent >= 4) chance += 0.95
   else if (parent === 3) chance += 0.85
-  else if (parent === 2) chance += 0.65
-  else if (parent === 1) chance += 0.4
+  else if (parent === 2) chance += 0.5
+  else if (parent === 1) chance += 0.25
   chance += tenths * 0.01
   return Math.min(1, chance)
 }
 
-/** Early level 2. Five points per credit, then a cap at certainty. */
-function earlySecondaryChance(intellect: number, willpower: number, parent: number, tenths: number): number {
-  let chance = traitBonus(intellect, 0, 0.1, 0.3) + traitBonus(willpower, 0, 0.1, 0.3)
-  if (parent >= 4) chance += 0.2
-  chance += tenths * 0.005
+/** Level 2 at 17. Under 0.4 credits there is no roll. The credit term stops at 60%. Both parents add, including a parent who has died. */
+function secondaryChance(intellect: number, willpower: number, motherLevel: number, fatherLevel: number, tenths: number): number {
+  if (tenths < SECONDARY_GATE) return 0
+  const credit = Math.min(SECONDARY_CREDIT_CAP, tenths * SECONDARY_CREDIT)
+  const chance = 0.1 + credit + Math.max(0, intellect - 1) * 0.15 + Math.max(0, willpower - 1) * 0.05 + secondaryParentBonus(motherLevel) + secondaryParentBonus(fatherLevel)
   return Math.min(1, chance)
 }
 
-/** Level 2 at 18. Traits and parents add, then the sum scales by credits over a 4-credit course. */
-function finalSecondaryChance(intellect: number, willpower: number, parent: number, tenths: number): number {
-  let sum = traitBonus(intellect, 0.2, 0.4, 0.6) + traitBonus(willpower, 0.2, 0.4, 0.6)
-  if (parent >= 4) sum += 0.3
-  else if (parent === 3) sum += 0.15
-  return Math.min(1, (sum * Math.min(tenths, SECONDARY_CAP)) / 40)
+function secondaryParentBonus(level: number): number {
+  if (level >= 4) return 0.2
+  if (level === 3) return 0.1
+  if (level === 2) return 0.05
+  return 0
 }
 
 function traitBonus(score: number, low: number, mid: number, high: number): number {
@@ -2416,20 +2428,21 @@ function passedExam(chance: number, seed: string, year: number, person: number, 
 }
 
 /**
- * Founding literacy. Intellect 1 is half level 1. Intellect 2 is mostly level 1,
- * with some level 2 and a few left at 0. Intellect 3 splits level 1 and level 2.
- * Ages 6–12 fold any level 2 chance into level 1. Ages 5 and under stay at 0.
+ * Founding literacy. Ages 5 and under stay at 0. From 6 up, intellect 1 is 5%
+ * level 1 and intellect 2 is 25% level 1. Intellect 3 is 60% literate. At 13
+ * and older, a fifth of that 60% is level 2. Ages 6–12 take that share as level 1.
  */
 function foundingEducation(age: number, intellect: number, rng: () => number): number {
   if (age <= 5) return 0
   const roll = rng()
   const child = age <= 12
-  if (intellect <= 1) return roll < 0.5 ? 0 : 1
-  if (intellect >= 3) return child || roll < 0.5 ? 1 : 2
-  if (child) return roll < 0.1 ? 0 : 1
-  if (roll < 0.1) return 0
-  if (roll < 0.8) return 1
-  return 2
+  if (intellect <= 1) return roll < 0.05 ? 1 : 0
+  if (intellect >= 3) {
+    if (roll >= 0.6) return 0
+    if (!child && roll < 0.12) return 2
+    return 1
+  }
+  return roll < 0.25 ? 1 : 0
 }
 
 function rollCouple(rng: () => number): { mother: number; father: number } {

@@ -5,6 +5,8 @@ import { noteOperatingIncome, OCCUPATION, Sex, type People } from "@/lib/people"
 import { formatTons, GOOD_LABEL, type Farms, type Good } from "@/lib/produce"
 import { Feature } from "@/lib/types"
 import { MONTHLY_HOURS, projectOfOffice, type RoadBook } from "@/lib/roads"
+import { GRAMMAR_HOURS, type GrammarSchool } from "@/lib/grammar"
+import { SCHOOL_HOURS, type SchoolHouse } from "@/lib/school"
 import { WORKSHOP_HOURS, type WorkshopSite } from "@/lib/workshop"
 
 /** Man-hours to raise a caravan house. The family pays the treasury for these up front. */
@@ -309,7 +311,9 @@ export function workCaravans(
   sites: readonly WorkshopSite[] = [],
   farms: Farms = { rows: [] },
   feature: Uint8Array = new Uint8Array(),
-): { houses: CaravanHouse[]; sites: WorkshopSite[]; farms: Farms; feature: Uint8Array; changedLand: boolean } {
+  schools: readonly SchoolHouse[] = [],
+  grammars: readonly GrammarSchool[] = [],
+): { houses: CaravanHouse[]; sites: WorkshopSite[]; schools: SchoolHouse[]; grammars: GrammarSchool[]; farms: Farms; feature: Uint8Array; changedLand: boolean } {
   const standing = new Map(structures.filter((structure) => structure.kind === "caravan-house" && !structure.pending && !structure.removing).map((structure) => [structure.id, structure]))
   const next = houses
     .filter((house) => standing.has(house.structureId))
@@ -332,9 +336,25 @@ export function workCaravans(
       const clearHours = site.clearHours ?? 0
       return { ...site, needs: site.needs.map((need) => ({ ...need })), clearHours, clearWood: site.clearWood ?? 0, cleared: site.cleared ?? clearHours === 0 }
     })
-  const jobs: { kind: "caravan" | "workshop"; structureId: number; spent: number; goal: number; officeId: number | null }[] = [
-    ...next.map((house) => ({ kind: "caravan" as const, structureId: house.structureId, spent: house.spent, goal: caravanGoal(house), officeId: house.officeId })),
-    ...shops.map((site) => ({ kind: "workshop" as const, structureId: site.structureId, spent: site.spent, goal: (site.hours ?? WORKSHOP_HOURS) + (site.clearHours ?? 0), officeId: site.officeId })),
+  const schoolStanding = new Map(structures.filter((structure) => structure.kind === "schoolhouse" && !structure.pending && !structure.removing).map((structure) => [structure.id, structure]))
+  const nextSchools = schools
+    .filter((school) => schoolStanding.has(school.structureId))
+    .map((school) => {
+      const clearHours = school.clearHours ?? 0
+      return { ...school, teacher: school.teacher ? { ...school.teacher } : null, students: [...school.students], needs: school.needs.map((need) => ({ ...need })), clearHours, clearWood: school.clearWood ?? 0, cleared: school.cleared ?? clearHours === 0 }
+    })
+  const grammarStanding = new Map(structures.filter((structure) => structure.kind === "grammar-school" && !structure.pending && !structure.removing).map((structure) => [structure.id, structure]))
+  const nextGrammars = grammars
+    .filter((school) => grammarStanding.has(school.structureId))
+    .map((school) => {
+      const clearHours = school.clearHours ?? 0
+      return { ...school, headmaster: school.headmaster ? { ...school.headmaster } : null, students: [...school.students], needs: school.needs.map((need) => ({ ...need })), clearHours, clearWood: school.clearWood ?? 0, cleared: school.cleared ?? clearHours === 0 }
+    })
+  const jobs: { kind: "caravan" | "workshop" | "school" | "grammar"; structureId: number; spent: number; goal: number; officeId: number | null; hands: number | null }[] = [
+    ...next.map((house) => ({ kind: "caravan" as const, structureId: house.structureId, spent: house.spent, goal: caravanGoal(house), officeId: house.officeId, hands: null })),
+    ...shops.map((site) => ({ kind: "workshop" as const, structureId: site.structureId, spent: site.spent, goal: (site.hours ?? WORKSHOP_HOURS) + (site.clearHours ?? 0), officeId: site.officeId, hands: null })),
+    ...nextSchools.map((school) => ({ kind: "school" as const, structureId: school.structureId, spent: school.spent, goal: SCHOOL_HOURS + (school.clearHours ?? 0), officeId: school.officeId, hands: null })),
+    ...nextGrammars.map((school) => ({ kind: "grammar" as const, structureId: school.structureId, spent: school.spent, goal: GRAMMAR_HOURS + (school.clearHours ?? 0), officeId: school.officeId, hands: null })),
   ]
   const busy = new Set(offices.map((office) => office.structureId).filter((id) => projectOfOffice(book, id) !== null))
   const ready = offices.filter((office) => office.crew.length > 0 && !busy.has(office.structureId) && structures.some((structure) => structure.id === office.structureId && structure.kind === "construction-office" && !structure.pending && !structure.removing))
@@ -344,6 +364,7 @@ export function workCaravans(
     const choice = pickOffice(ready.filter((office) => !busy.has(office.structureId)), left)
     job.officeId = choice?.structureId ?? null
     if (!choice) continue
+    job.hands = choice.structureId
     busy.add(choice.structureId)
     job.spent += Math.min(left, choice.crew.length * MONTHLY_HOURS)
   }
@@ -379,13 +400,41 @@ export function workCaravans(
       site.cleared = true
     }
   }
+  for (const school of nextSchools) {
+    const job = jobs.find((item) => item.kind === "school" && item.structureId === school.structureId)
+    if (!job) continue
+    school.spent = job.spent
+    school.officeId = job.officeId
+    const structure = schoolStanding.get(school.structureId)
+    if (structure && job.spent >= (school.clearHours ?? 0) && !school.cleared) {
+      const granted = grantClearing(stock, cover, job.hands ?? -1, structure.tiles, school.clearWood ?? 0)
+      stock = granted.farms
+      cover = granted.feature
+      changedLand = changedLand || granted.changedLand
+      school.cleared = true
+    }
+  }
+  for (const school of nextGrammars) {
+    const job = jobs.find((item) => item.kind === "grammar" && item.structureId === school.structureId)
+    if (!job) continue
+    school.spent = job.spent
+    school.officeId = job.officeId
+    const structure = grammarStanding.get(school.structureId)
+    if (structure && job.spent >= (school.clearHours ?? 0) && !school.cleared) {
+      const granted = grantClearing(stock, cover, job.hands ?? -1, structure.tiles, school.clearWood ?? 0)
+      stock = granted.farms
+      cover = granted.feature
+      changedLand = changedLand || granted.changedLand
+      school.cleared = true
+    }
+  }
   for (const house of next) {
     const structure = standing.get(house.structureId)
     if (!structure || !shipping.has(house.structureId)) continue
     const tons = shipments.filter((item) => item.postId === house.structureId && item.way === "export").length
     house.history = [...house.history, { tons, linked: roadLinked(structure, book, size) }].slice(-24)
   }
-  return { houses: next, sites: shops, farms: stock, feature: cover, changedLand }
+  return { houses: next, sites: shops, schools: nextSchools, grammars: nextGrammars, farms: stock, feature: cover, changedLand }
 }
 
 /** The clearing hours are a prefix of the build. Their wood goes into this building's pantry, and the woods become prairie. */

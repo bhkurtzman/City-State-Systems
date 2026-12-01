@@ -51,7 +51,7 @@ export type Holdings = {
   rows: Holding[]
 }
 
-export type PropertyLine = { label: string; value: string }
+export type PropertyLine = { label: string; value: string; group?: "Outputs" | "Inputs" | "Goods" | "Supplies" }
 
 export function defaultLandSchedule(): LandSchedule {
   return {
@@ -105,7 +105,7 @@ export function settleHoldings(
   const rows = holdings.rows
     .filter((row) => {
       const structure = byId.get(row.structureId)
-      return structure !== undefined && structure.kind !== "construction-office"
+      return structure !== undefined && structure.kind !== "construction-office" && structure.kind !== "schoolhouse" && structure.kind !== "grammar-school"
     })
     .map((row) => ({ ...row }))
   if (idMap) {
@@ -115,7 +115,7 @@ export function settleHoldings(
     }
   }
   for (const structure of structures) {
-    if (structure.pending || structure.removing || structure.kind === "construction-office") continue
+    if (structure.pending || structure.removing || structure.kind === "construction-office" || structure.kind === "schoolhouse" || structure.kind === "grammar-school") continue
     if (rows.some((row) => row.structureId === structure.id)) continue
     rows.push({ structureId: structure.id, owner: -1, lease: 0, leaseMonth: month, paid: 0 })
   }
@@ -170,7 +170,7 @@ export function propertyLines(
   size: number,
   schedule: LandSchedule,
 ): PropertyLine[] {
-  if (structure.kind === "construction-office") return [{ label: "Owner", value: "State" }]
+  if (structure.kind === "construction-office" || structure.kind === "schoolhouse" || structure.kind === "grammar-school") return [{ label: "Owner", value: "State" }]
   if (structure.pending) return [{ label: "Offer", value: "Not for sale yet" }]
   const row = holdings.rows.find((item) => item.structureId === structure.id)
   const living = householdLine(structure, holdings, people, row?.owner ?? -1)

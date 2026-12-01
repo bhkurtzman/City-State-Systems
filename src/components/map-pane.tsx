@@ -2,7 +2,7 @@
 
 import { useEffect, useImperativeHandle, useRef, useState, type PointerEvent as ReactPointerEvent, type Ref } from "react"
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { CARAVAN_STYLE, caravanPreview, FARMSTEAD_CAP, farmRect, HOME_STYLE, isPlaced, isWater, OFFICE_STYLE, officePreview, PLOP_STYLE, raisedGround, SHACK_STYLE, shackPreview, shopPreview, type BuildTool, type Structure } from "@/lib/buildings"
+import { CARAVAN_STYLE, caravanPreview, FARMSTEAD_CAP, farmRect, GRAMMAR_STYLE, grammarPreview, HOME_STYLE, isPlaced, isWater, OFFICE_STYLE, officePreview, PLOP_STYLE, raisedGround, SCHOOL_STYLE, SHACK_STYLE, shackPreview, shopPreview, type BuildTool, type Structure } from "@/lib/buildings"
 import { paintLayer } from "@/lib/colors"
 import { bridgeTileOpen, cardinalLine } from "@/lib/roads"
 import { Terrain, type LayerId, type World } from "@/lib/types"
@@ -425,6 +425,14 @@ function drawStructures(context: CanvasRenderingContext2D, structures: readonly 
       drawLabelBox(context, structure.tiles, size, view, CARAVAN_STYLE.fill, CARAVAN_STYLE.label, alpha)
       continue
     }
+    if (structure.kind === "schoolhouse") {
+      drawLabelBox(context, structure.tiles, size, view, SCHOOL_STYLE.fill, SCHOOL_STYLE.label, alpha, SCHOOL_STYLE.ink)
+      continue
+    }
+    if (structure.kind === "grammar-school") {
+      drawLabelBox(context, structure.tiles, size, view, GRAMMAR_STYLE.fill, GRAMMAR_STYLE.label, alpha, GRAMMAR_STYLE.ink)
+      continue
+    }
     const style = PLOP_STYLE[structure.kind]
     drawLabelBox(context, structure.tiles, size, view, style.fill, style.label, alpha)
   }
@@ -511,6 +519,18 @@ function drawGhost(
     drawLabelBox(context, preview.tiles, world.size, view, preview.open ? PLOP_STYLE.shop.fill : "rgba(168, 48, 36, 0.9)", PLOP_STYLE.shop.label, 0.45)
     return
   }
+  if (tool === "schoolhouse") {
+    const preview = shopPreview(hover.x, hover.y, world.size, world.terrain, world.feature, taken)
+    if (!preview) return
+    drawLabelBox(context, preview.tiles, world.size, view, preview.open ? SCHOOL_STYLE.fill : "rgba(168, 48, 36, 0.9)", SCHOOL_STYLE.label, 0.45, SCHOOL_STYLE.ink)
+    return
+  }
+  if (tool === "grammar-school") {
+    const preview = grammarPreview(hover.x, hover.y, world.size, world.terrain, world.feature, taken)
+    if (!preview) return
+    drawLabelBox(context, preview.tiles, world.size, view, preview.open ? GRAMMAR_STYLE.fill : "rgba(168, 48, 36, 0.9)", GRAMMAR_STYLE.label, 0.45, GRAMMAR_STYLE.ink)
+    return
+  }
   if (tool === "construction-office") {
     const preview = officePreview(hover.x, hover.y, world.size, world.terrain, world.feature, taken)
     if (!preview) return
@@ -562,6 +582,7 @@ function drawLabelBox(
   fill: string,
   label: string,
   alpha: number,
+  ink = "#fff8e7",
 ) {
   let minX = size
   let minY = size
@@ -590,7 +611,7 @@ function drawLabelBox(
   if (width < 16 || height < 10) return
   context.save()
   context.globalAlpha = 1
-  context.fillStyle = "#fff8e7"
+  context.fillStyle = ink
   context.font = `600 ${Math.max(8, Math.floor(Math.min(width, height) * 0.42))}px sans-serif`
   context.textAlign = "center"
   context.textBaseline = "middle"

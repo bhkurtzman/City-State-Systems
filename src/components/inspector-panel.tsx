@@ -2,6 +2,7 @@
 
 import { Button } from "@/components/ui/button"
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import { Input } from "@/components/ui/input"
 import { Slider } from "@/components/ui/slider"
 import { structureKindName, type Structure } from "@/lib/buildings"
 import type { OfficeCrew } from "@/lib/construction"
@@ -104,9 +105,11 @@ type BuildingInspectorProps = {
   open: boolean
   onToggle: () => void
   onWorkers: (structureId: number, target: number) => void
+  school?: { tuition: number } | null
+  onTuition?: (structureId: number, tuition: number) => void
 }
 
-export function BuildingInspector({ structure, chosen, lines, office, wage, road, open, onToggle, onWorkers }: BuildingInspectorProps) {
+export function BuildingInspector({ structure, chosen, lines, office, wage, road, open, onToggle, onWorkers, school = null, onTuition }: BuildingInspectorProps) {
   if (!open) {
     return (
       <Button type="button" variant="outline" size="sm" onClick={onToggle}>
@@ -128,7 +131,7 @@ export function BuildingInspector({ structure, chosen, lines, office, wage, road
       </CardHeader>
       <CardContent>
         {structure ? (
-          <BuildingReadout structure={structure} lines={lines} office={office} wage={wage} onWorkers={onWorkers} />
+          <BuildingReadout structure={structure} lines={lines} office={office} wage={wage} onWorkers={onWorkers} school={school} onTuition={onTuition} />
         ) : road && road.length > 0 ? (
           <dl className="grid gap-2 text-sm">
             {road.map((line) => (
@@ -153,34 +156,58 @@ function BuildingReadout({
   office,
   wage,
   onWorkers,
+  school,
+  onTuition,
 }: {
   structure: Structure
   lines: readonly PropertyLine[]
   office: OfficeCrew | null
   wage: number
   onWorkers: (structureId: number, target: number) => void
+  school: { tuition: number } | null
+  onTuition?: (structureId: number, tuition: number) => void
 }) {
   const status = structure.removing ? "Removing" : structure.pending ? "Planned" : "In place"
   const fresh = !structure.pending && structure.fresh.length > 0 ? structure.fresh.length : 0
   const target = office?.target ?? 0
   const crew = office?.crew.length ?? 0
   const leaving = Math.max(0, crew - target)
+  const pantry = pantryBlocks(lines)
   return (
-    <dl className="grid gap-2 text-sm">
+    <div className="grid gap-2 text-sm">
+      <dl className="grid gap-2">
       <Row label="Kind" value={structureKindName(structure.kind)} />
       <Row label="Status" value={status} />
       <Row label="Tiles" value={`${structure.tiles.length}`} />
       <Row label="Area" value={`${(structure.tiles.length * CELL_M * CELL_M).toLocaleString("en-US")} m²`} />
       {fresh > 0 ? <Row label="Planned tiles" value={`${fresh}`} /> : null}
-      {lines.map((line) => (
+      {pantry.before.map((line) => (
         <Row key={line.label} label={line.label} value={line.value} />
       ))}
+      </dl>
+      {pantry.blocks.map((block) => (
+        <section key={block.name} className="rounded-md border p-3">
+          <h3 className="text-sm font-medium">{block.name}</h3>
+          <dl className="mt-2 grid gap-2">
+            {block.rows.map((line) => (
+              <Row key={line.label} label={line.label} value={line.value} />
+            ))}
+          </dl>
+        </section>
+      ))}
+      {pantry.after.length > 0 ? (
+        <dl className="grid gap-2">
+          {pantry.after.map((line) => (
+            <Row key={line.label} label={line.label} value={line.value} />
+          ))}
+        </dl>
+      ) : null}
       {structure.kind === "construction-office" ? (
         <div className="grid gap-2 pt-1">
-          <div className="grid grid-cols-[7.5rem_minmax(0,1fr)] gap-2">
+          <dl className="grid grid-cols-[7.5rem_minmax(0,1fr)] gap-2">
             <dt className="text-muted-foreground">Workers</dt>
             <dd className="font-medium">{crew} of {target}</dd>
-          </div>
+          </dl>
           <Row label="Man-hours" value={`${crew * MONTHLY_HOURS}`} />
           <Slider
             aria-label="Laborers"
@@ -201,8 +228,52 @@ function BuildingReadout({
           ) : null}
         </div>
       ) : null}
-    </dl>
+      {(structure.kind === "schoolhouse" || structure.kind === "grammar-school") && school && onTuition ? (
+        <div className="grid gap-1 pt-1">
+          <label className="text-muted-foreground" htmlFor={`tuition-${structure.id}`}>
+            Yearly fee
+          </label>
+          <Input
+            id={`tuition-${structure.id}`}
+            inputMode="numeric"
+            aria-label="Yearly tuition"
+            value={String(school.tuition)}
+            onChange={(event) => {
+              const digits = event.target.value.replace(/[^\d]/g, "").slice(0, 6)
+              onTuition(structure.id, digits === "" ? 0 : Number(digits))
+            }}
+            className="h-7 w-28 px-2 text-sm"
+          />
+        </div>
+      ) : null}
+    </div>
   )
+}
+
+const PANTRY_ORDER = ["Outputs", "Inputs", "Goods", "Supplies"] as const
+
+/** Stock lines become bordered groups. Other lines stay in the order they arrived. */
+function pantryBlocks(lines: readonly PropertyLine[]) {
+  const before: PropertyLine[] = []
+  const after: PropertyLine[] = []
+  const rows = new Map<string, PropertyLine[]>()
+  let stock = false
+  for (const line of lines) {
+    if (!line.group) {
+      if (stock) after.push(line)
+      else before.push(line)
+      continue
+    }
+    stock = true
+    const list = rows.get(line.group) ?? []
+    list.push(line)
+    rows.set(line.group, list)
+  }
+  const blocks = PANTRY_ORDER.flatMap((name) => {
+    const held = rows.get(name)
+    return held && held.length > 0 ? [{ name, rows: held }] : []
+  })
+  return { before, after, blocks }
 }
 
 function Row({ label, value }: { label: string; value: string }) {

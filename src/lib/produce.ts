@@ -113,6 +113,36 @@ const SHOP_LABEL: Record<ShopSpecialty, string> = {
   tanner: "Tanner",
 }
 
+/** Recipe outputs and inputs. A good that is both is an output. These match the batches in trade.ts. */
+const WORK_OUTPUT: Record<ShopSpecialty, readonly Good[]> = {
+  sawmill: ["lumber"],
+  blacksmith: ["steel-parts", "steel-tools"],
+  smokehouse: ["cured-fish", "cured-meat"],
+  creamery: ["cheese"],
+  brewer: ["beer"],
+  cooper: ["barrels"],
+  tanner: ["leather"],
+}
+
+const WORK_INPUT: Record<ShopSpecialty, readonly Good[]> = {
+  sawmill: ["wood"],
+  blacksmith: ["coal", "steel", "steel-parts", "lumber"],
+  smokehouse: ["fish", "meat", "wood", "salt", "barrels"],
+  creamery: ["dairy", "wood", "coal", "salt"],
+  brewer: ["grain", "wood", "coal"],
+  cooper: ["wood", "steel-parts"],
+  tanner: ["hide", "lime"],
+}
+
+/** What each shop sells. A supply that is also on this list is shown as goods. */
+const SHOP_SHELF: Record<"baker" | "grocer" | "butcher" | "hardware" | "draper", readonly Good[]> = {
+  baker: ["grain"],
+  grocer: ["fruit", "vegetables", "spices", "salt"],
+  butcher: ["meat", "fish", "dairy"],
+  hardware: ["steel-tools", "steel-parts", "barrels"],
+  draper: ["clothing", "leather", "textiles"],
+}
+
 /** How many equal shares the prairie is split into, including the fallow share. */
 type Layout = "quarters" | "thirds" | "none"
 
@@ -751,6 +781,8 @@ export function productionLines(
   structure: Structure,
   farms: Farms,
   people: People | null,
+  terrain: Uint8Array = new Uint8Array(),
+  feature: Uint8Array = new Uint8Array(),
 ): PropertyLine[] {
   if (structure.kind === "construction-office") return supplyLines(structure, farms)
   if (structure.pending) return []
@@ -776,12 +808,85 @@ export function productionLines(
     lines.push({ label: "Crops", value: record.uses.length > 0 ? [...record.uses.map((crop) => CROP_LABEL[crop]), "Fallow"].join(", ") : "No prairie crops" })
     if (record.fruitAge >= 0) lines.push({ label: "Orchard", value: record.fruitAge === 34 ? "Year 34, wood in February" : `Year ${record.fruitAge}` })
   }
+  const made = madeHere(structure, record, terrain, feature)
+  const consumed = usedHere(structure, record)
+  const sold = soldHere(structure, record)
   for (const good of GOODS) {
     if (record.store[good] <= 0) continue
-    lines.push({ label: GOOD_LABEL[good], value: formatTons(record.store[good]) })
+    const group = sold.has(good) ? "Goods" : made.has(good) ? "Outputs" : consumed.has(good) ? "Inputs" : "Supplies"
+    lines.push({ label: GOOD_LABEL[good], value: formatTons(record.store[good]), group })
   }
   if (people) lines.push({ label: "Yearly need", value: yearlyNeed(people, record.owner) })
   return lines
+}
+
+/** Goods this building makes. A sawpit is a sawmill. A farm's list follows its crops and its land. */
+function madeHere(structure: Structure, record: FarmRecord, terrain: Uint8Array, feature: Uint8Array): Set<Good> {
+  const made = new Set<Good>()
+  const craft = structure.kind === "sawpit" ? "sawmill" : record.specialty
+  if (craft) for (const good of WORK_OUTPUT[craft]) made.add(good)
+  if (structure.kind !== "farmstead") return made
+  if (record.uses.includes("grain") || record.uses.includes("fiber")) made.add("grain")
+  if (record.uses.includes("fiber")) made.add("fiber")
+  if (record.uses.includes("vegetables")) {
+    made.add("vegetables")
+    made.add("spices")
+  }
+  if (record.uses.includes("fruit")) {
+    made.add("fruit")
+    made.add("dried-fruit")
+  }
+  if (record.uses.includes("livestock")) {
+    made.add("livestock")
+    made.add("dairy")
+    made.add("meat")
+    made.add("hide")
+  }
+  let woods = false
+  for (const tile of structure.tiles) {
+    const ground = terrain[tile]
+    if (ground === Terrain.Sea) {
+      made.add("fish")
+      made.add("salt")
+    } else if (ground === Terrain.Fresh) made.add("fish")
+    const cover = feature[tile]
+    if (cover === Feature.Woodland) {
+      woods = true
+      made.add("wood")
+      made.add("fruit")
+      made.add("dried-fruit")
+      made.add("meat")
+      made.add("hide")
+    } else if (cover === Feature.Forest) {
+      woods = true
+      made.add("wood")
+      made.add("vegetables")
+      made.add("meat")
+      made.add("hide")
+    } else if (cover === Feature.Wetland) {
+      made.add("meat")
+      made.add("fiber")
+    }
+  }
+  if (woods) made.add("coal")
+  return made
+}
+
+/** Recipe inputs that are not themselves outputs. */
+function usedHere(structure: Structure, record: FarmRecord): Set<Good> {
+  const used = new Set<Good>()
+  const craft = structure.kind === "sawpit" ? "sawmill" : record.specialty
+  if (!craft) return used
+  for (const good of WORK_INPUT[craft]) used.add(good)
+  return used
+}
+
+/** Shelf lines. A shop's list is its specialty. The market stocks every shelf good. */
+function soldHere(structure: Structure, record: FarmRecord): Set<Good> {
+  const sold = new Set<Good>()
+  if (structure.kind === "shop" && record.retail) for (const good of SHOP_SHELF[record.retail]) sold.add(good)
+  if (structure.kind === "market") for (const good of Object.keys(SHELF_TARGET) as Good[]) sold.add(good)
+  return sold
 }
 
 /** The office pantry. Empty until construction supplies are stocked. */
@@ -791,7 +896,7 @@ function supplyLines(structure: Structure, farms: Farms): PropertyLine[] {
   if (record) {
     for (const good of GOODS) {
       if ((record.store[good] ?? 0) <= 0) continue
-      lines.push({ label: GOOD_LABEL[good], value: formatTons(record.store[good]) })
+      lines.push({ label: GOOD_LABEL[good], value: formatTons(record.store[good]), group: "Supplies" })
     }
   }
   if (lines.length === 0) lines.push({ label: "Supplies", value: "None" })

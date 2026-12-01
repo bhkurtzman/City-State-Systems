@@ -433,7 +433,7 @@ function treasuryRows(cash: string, ongoingExpenses: number | null, capitalExpen
     { label: "Tax income", note: "Last year.", value: BLANK },
     {
       label: "Capital income",
-      note: "Last year. Sales of land, resources, and the like.",
+      note: "Last year. Sales of land and resources, and school and grammar school fees.",
       value: treasuryMoney(capitalIncome),
     },
     { label: "Debt", value: BLANK },
@@ -503,6 +503,13 @@ function DemandPanel({ groups, onClose }: { groups: DemandGroup[]; onClose: () =
   )
 }
 
+const RESOURCE_GROUPS: { name: string; goods: readonly string[] }[] = [
+  { name: "Produce", goods: ["Grain", "Vegetables", "Fruit", "Meat", "Fish", "Dairy", "Livestock"] },
+  { name: "Raw Materials", goods: ["Fiber", "Hides", "Lime", "Wood", "Coal", "Salt"] },
+  { name: "Processed Foods", goods: ["Dried fruit", "Spices", "Cheese", "Beer", "Cured fish", "Cured meat"] },
+  { name: "Manufactured Goods", goods: ["Lumber", "Barrels", "Leather", "Textiles", "Clothing", "Steel", "Steel parts", "Steel tools", "Wagon parts"] },
+]
+
 function EconomyPanel({
   rows,
   prices,
@@ -542,7 +549,18 @@ function EconomyPanel({
             <RowList rows={rows} />
           </TabsContent>
           <TabsContent value="resources">
-            <RowList rows={resources} />
+            {RESOURCE_GROUPS.map((group) => {
+              const lines = group.goods.flatMap((label) => resources.filter((row) => row.label === label))
+              if (lines.length === 0) return null
+              return (
+                <section key={group.name} className="mt-4 rounded-md border p-3 first:mt-0">
+                  <h3 className="text-sm font-medium">{group.name}</h3>
+                  <div className="mt-2">
+                    <RowList rows={lines} />
+                  </div>
+                </section>
+              )
+            })}
           </TabsContent>
           <TabsContent value="classes">
             <RowList rows={classRows(classes)} />

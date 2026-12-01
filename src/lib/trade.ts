@@ -1235,16 +1235,25 @@ export function tradeMonth(
   restock(nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, marketIds, posts, protein.orders, protein.headOf)
   const openNeeds = familyNeeds.map((need) => ({ ...need }))
   const bought: { structureId: number; good: Good; taken: number }[] = []
-  const buySites = () => {
+  const buySites = (finish: boolean) => {
     for (const need of openNeeds) {
-      if (need.hundredths <= 0 || need.buyer < 0) continue
-      const fill = buyBuild(nextFarms, stock, stockOwner, stockAsk, wealth, need.buyer, need.good, need.hundredths, prices, targets, feeNow, false, need.structureId)
+      if (need.hundredths <= 0) continue
+      const buyer = need.buyer < 0 ? -1 : need.buyer
+      const want = need.hundredths
+      const roundImport = finish && want < TON && constructionBidTons(nextFarms, targets, prices, need.good, want, buyer, need.structureId) === 1
+      const fill = buyBuild(nextFarms, stock, stockOwner, stockAsk, wealth, buyer, need.good, want, prices, targets, feeNow, roundImport, need.structureId)
       if (fill.taken <= 0) continue
-      need.hundredths = Math.max(0, need.hundredths - fill.taken)
-      bought.push({ structureId: need.structureId, good: need.good, taken: fill.taken })
+      const spare = fill.taken - want
+      if (spare > 0) {
+        const row = nextFarms.rows.find((item) => item.structureId === need.structureId)
+        if (row) row.store[need.good] = (row.store[need.good] ?? 0) + spare
+      }
+      const used = Math.min(fill.taken, want)
+      need.hundredths = Math.max(0, want - used)
+      bought.push({ structureId: need.structureId, good: need.good, taken: used })
     }
   }
-  buySites()
+  buySites(false)
   for (const need of stateNeeds) {
     if (need.hundredths <= 0) continue
     const row = nextFarms.rows.find((item) => item.structureId === need.structureId)
@@ -1256,7 +1265,7 @@ export function tradeMonth(
     if (!row) continue
     takeState(nextFarms, stock, stockOwner, stockAsk, wealth, row, need.good, need.hundredths, prices, targets, feeNow)
   }
-  buySites()
+  buySites(true)
   for (const good of GOODS) {
     if ((stock[good] ?? 0) > 0) continue
     stock[good] = 0
@@ -2567,6 +2576,51 @@ function localShelfHundredths(
   return hundredths
 }
 
+/** Lumber and wood move by the ton. A short construction need cannot take that lot, so it is not local. */
+function localBuildLot(
+  farms: Farms,
+  targets: Map<number, Record<Good, number>>,
+  prices: Record<Good, number>,
+  good: Good,
+  buyer: number,
+  buyerSite: number,
+): boolean {
+  if (good === "lumber" || good === "wood") return false
+  const unit = offerPrice(good, prices, 0)
+  const budget = new Map<number, number>()
+  for (const row of farms.rows) {
+    const kind = routes.kindOf.get(row.structureId)
+    if (buyer < 0 && kind === "construction-office") continue
+    if (row.owner === buyer && buyer >= 0 && kind === "market") continue
+    if (kind !== "market" && kind !== "workshop" && kind !== "sawpit" && kind !== "farmstead" && kind !== "construction-office") continue
+    if (!haulAllowed(row.structureId, buyerSite)) continue
+    if (!sellProtein(row.structureId, good)) continue
+    const office = kind === "construction-office"
+    const price = kind === "market" || (office && good !== "wood") ? sellPrice(row.cost?.[good] ?? unit) : workshopAsk(row.structureId, good, unit)
+    if (buyer < 0 && !statePrice(good, price)) continue
+    const room = office ? (row.store[good] ?? 0) : spareAt(farms, row, good, targets, budget)
+    if (room >= RETAIL_MIN) return true
+  }
+  return false
+}
+
+/** Whole tons already ordered, or one import ton when a short construction need has no local lot. */
+function constructionBidTons(
+  farms: Farms,
+  targets: Map<number, Record<Good, number>>,
+  prices: Record<Good, number>,
+  good: Good,
+  hundredths: number,
+  buyer: number,
+  buyerSite: number,
+): number {
+  if (hundredths <= 0) return 0
+  const tons = Math.floor(hundredths / TON)
+  if (tons >= 1) return tons
+  if (localBuildLot(farms, targets, prices, good, buyer, buyerSite)) return 0
+  return 1
+}
+
 function gatherImportBids(
   farms: Farms,
   prices: Record<Good, number>,
@@ -2610,9 +2664,11 @@ function gatherImportBids(
   }
   for (const need of buildNeeds) {
     if (!qualifies(need.good)) continue
-    const tons = Math.floor(need.hundredths / TON)
+    const buyer = need.buyer ?? -1
+    const site = need.structureId ?? -1
+    const tons = constructionBidTons(farms, targets, prices, need.good, need.hundredths, buyer, site)
     if (tons < 1) continue
-    bids.push({ good: need.good, buyer: need.buyer ?? -1, structureId: need.structureId ?? -1, hundredths: tons * TON, defer: true })
+    bids.push({ good: need.good, buyer, structureId: site, hundredths: tons * TON, defer: true })
   }
   return bids
 }
@@ -3520,8 +3576,8 @@ function marketProteinOrder(rank: SocialClass, prices: Record<Good, number>, rng
   const dearest = ranked[2]
   const roll = rng()
   let first = cheapest
-  if (roll >= 0.9 && proteinBasket(dearest, prices) <= proteinBasket(cheapest, prices) * 10) first = dearest
-  else if (roll >= 0.5 && proteinBasket(second, prices) <= proteinBasket(cheapest, prices) * 5) first = second
+  if (roll >= 0.9 && proteinBasket(dearest, prices) <= proteinBasket(cheapest, prices) * 20) first = dearest
+  else if (roll >= 0.5 && proteinBasket(second, prices) <= proteinBasket(cheapest, prices) * 10) first = second
   return [first, ...ranked.filter((good) => good !== first)]
 }
 
@@ -3772,17 +3828,6 @@ function sellPrice(unit: number): number {
 /** What a local buyer pays. The post's bid and ask are separate, and the town price can sit outside them. */
 function offerPrice(good: Good, prices: Record<Good, number>, _fee: number): number {
   return clampPrice(prices[good] ?? PRICE_FLOOR)
-}
-
-/** Fruit pairs with vegetables. Meat, fish, and dairy each pair with the cheaper of the other two. */
-function substituteQuote(good: Good, prices: Record<Good, number>, fee: number): number | null {
-  if (good === "fruit") return offerPrice("vegetables", prices, fee)
-  if (good === "vegetables") return offerPrice("fruit", prices, fee)
-  if (good === "meat" || good === "fish" || good === "dairy") {
-    const others = (["meat", "fish", "dairy"] as const).filter((item) => item !== good)
-    return Math.min(offerPrice(others[0], prices, fee), offerPrice(others[1], prices, fee))
-  }
-  return null
 }
 
 function rememberCost(row: { cost?: Partial<Record<Good, number>>; store: Record<Good, number> }, good: Good, added: number, unit: number) {
@@ -4259,8 +4304,6 @@ function fillShelves(
       const atHalf = pile.shelf * 2 <= target
       if (!atHalf && (target < 2 * TON || pile.need < TON)) continue
       const unit = offerPrice(good, prices, fee)
-      const other = substituteQuote(good, prices, fee)
-      if (other !== null && unit > other * 100) continue
       const before = shop.store[good] ?? 0
       const draws = marketDraws(farms, stock, stockOwner, stockAsk, wealth, shop, good, prices, targets, unit, routes.kindOf.get(shelf.id) === "market")
       drawSources(wealth, shop.owner, routes.kindOf.get(shelf.id) === "shop" ? draws.filter((draw) => shopLinked(shelf.id, draw.id, good)) : draws, coverLots(pile.need, TON), false, true, good)

@@ -48,13 +48,26 @@ const BUILD_INFO: Partial<Record<BuildTool, { name: string; detail: string }>> =
     name: "Shop",
     detail: "500 man-hours, 12 t of lumber, and 0.1 t of steel parts. Woods add clearing time. Baker, grocer, butcher, hardware, or draper.",
   },
+  schoolhouse: {
+    name: "Schoolhouse",
+    detail: "A state 1×2. 500 man-hours, 12 t of lumber, and 0.1 t of steel parts, paid from the treasury. Teaches twenty boys, ages 6–12. One literate teacher at the E2 wage.",
+  },
+  "grammar-school": {
+    name: "Grammar School",
+    detail: "A state 1×3. 700 man-hours, 16 t of lumber, and 0.1 t of steel parts, paid from the treasury. Teaches thirty literate boys, ages 13–17. One headmaster at the E3 wage.",
+  },
   "caravan-house": {
     name: "Caravan House",
     detail: "A 2×3 house. 1,500 man-hours, 40 t of lumber, 0.4 t of steel parts, and 1 t of wagon parts. Hauls goods once a finished road reaches the map edge. Buys 3 t of livestock and, in July, has a 15% chance to use 1 t.",
   },
 }
 
-export type BuildCategory = "basic" | "infrastructure" | "production" | "residential"
+export type BuildCategory = "basic" | "infrastructure" | "production" | "residential" | "government"
+
+const GOVERNMENT: readonly { id: BuildTool; label: string; enabled: boolean }[] = [
+  { id: "schoolhouse", label: "Schoolhouse", enabled: true },
+  { id: "grammar-school", label: "Grammar School", enabled: true },
+]
 
 const INFRASTRUCTURE: readonly { id: BuildTool; label: string; enabled: boolean }[] = [
   { id: "cart-path", label: "Cart Path", enabled: true },
@@ -189,6 +202,15 @@ export function CategoryBar({
       <Button
         type="button"
         size="sm"
+        variant={category === "government" ? "secondary" : "outline"}
+        aria-pressed={category === "government"}
+        onClick={() => onCategory("government")}
+      >
+        Government
+      </Button>
+      <Button
+        type="button"
+        size="sm"
         variant={tool === "delete" ? "secondary" : "outline"}
         aria-pressed={tool === "delete"}
         className="ml-auto"
@@ -211,7 +233,16 @@ export function BuildingMenu({
   structures: readonly Structure[]
   onTool: (tool: BuildTool) => void
 }) {
-  const buildings = category === "infrastructure" ? INFRASTRUCTURE : category === "production" ? PRODUCTION : category === "residential" ? RESIDENTIAL : BASIC_BUILDINGS
+  const buildings =
+    category === "infrastructure"
+      ? INFRASTRUCTURE
+      : category === "production"
+        ? PRODUCTION
+        : category === "residential"
+          ? RESIDENTIAL
+          : category === "government"
+            ? GOVERNMENT
+            : BASIC_BUILDINGS
   return (
     <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
       {buildings.map((building) => {

@@ -4,7 +4,7 @@ import { Feature, Terrain } from "@/lib/types"
 export const FARMSTEAD_CAP = 2000
 
 export type PlopKind = "trading-post" | "workshop" | "market" | "sawpit" | "shop"
-export type StructureKind = "farmstead" | "shack" | "construction-office" | "caravan-house" | PlopKind
+export type StructureKind = "farmstead" | "shack" | "construction-office" | "caravan-house" | "schoolhouse" | "grammar-school" | PlopKind
 export type BuildTool = StructureKind | "logging-camp" | "mining-camp" | "cart-path" | "wooden-bridge" | "delete"
 
 /** Standing buildings of these kinds, not ones marked for removal. Deleting one frees the slot. */
@@ -45,6 +45,8 @@ export const HOME_STYLE = { fill: "#2f8a3e", label: "H" }
 export const SHACK_STYLE = { fill: HOME_STYLE.fill, label: "S" }
 export const OFFICE_STYLE = { fill: "#e0b400", label: "CO" }
 export const CARAVAN_STYLE = { fill: "#7a2f4a", label: "CH" }
+export const SCHOOL_STYLE = { fill: "#f7f4ea", label: "SH", ink: "#1c2430" }
+export const GRAMMAR_STYLE = { fill: "#f7f4ea", label: "GS", ink: "#1c2430" }
 export const OFFICE_SPAN = 3
 export const CARAVAN_WIDTH = 2
 export const CARAVAN_HEIGHT = 3
@@ -59,6 +61,8 @@ const STRUCTURE_NAME: Record<StructureKind, string> = {
   market: "Market",
   sawpit: "Sawpit",
   shop: "Shop",
+  schoolhouse: "Schoolhouse",
+  "grammar-school": "Grammar School",
 }
 
 export type Structure = {
@@ -87,9 +91,9 @@ export function isPlop(tool: BuildTool | null): tool is PlopKind {
   return tool === "trading-post" || tool === "workshop" || tool === "market" || tool === "sawpit" || tool === "shop"
 }
 
-/** A building dropped by one click: a 2×2 shop, a 1×2 shack, or a 3×3 office. */
-export function isPlaced(tool: BuildTool | null): tool is PlopKind | "shack" | "construction-office" | "caravan-house" {
-  return isPlop(tool) || tool === "shack" || tool === "construction-office" || tool === "caravan-house"
+/** A building dropped by one click: a 2×2 shop, a 1×2 shack, a 1×2 schoolhouse, a 1×3 grammar school, or a 3×3 office. */
+export function isPlaced(tool: BuildTool | null): tool is PlopKind | "shack" | "construction-office" | "caravan-house" | "schoolhouse" | "grammar-school" {
+  return isPlop(tool) || tool === "shack" || tool === "construction-office" || tool === "caravan-house" || tool === "schoolhouse" || tool === "grammar-school"
 }
 
 /** Prairie, scrub, or barren, and not a mountain. */
@@ -142,6 +146,27 @@ export function shopPreview(
   const open = (pair: [number, number]) => pair.every((index) => raisedGround(terrain, feature, index) && !blocked(index))
   if (east && open(east)) return { tiles: east, open: true }
   if (south && open(south)) return { tiles: south, open: true }
+  if (east) return { tiles: east, open: false }
+  if (south) return { tiles: south, open: false }
+  return null
+}
+
+/** A 1×3 grammar school. East of the click when that run is open, otherwise south. Wetland and mountain are refused. */
+export function grammarPreview(
+  x: number,
+  y: number,
+  size: number,
+  terrain: Uint8Array,
+  feature: Uint8Array,
+  blocked: (index: number) => boolean,
+): { tiles: number[]; open: boolean } | null {
+  if (x < 0 || y < 0 || x >= size || y >= size) return null
+  const origin = y * size + x
+  const east = x + 2 < size ? [origin, origin + 1, origin + 2] : null
+  const south = y + 2 < size ? [origin, origin + size, origin + size * 2] : null
+  const fits = (tiles: number[]) => tiles.every((index) => raisedGround(terrain, feature, index) && !blocked(index))
+  if (east && fits(east)) return { tiles: east, open: true }
+  if (south && fits(south)) return { tiles: south, open: true }
   if (east) return { tiles: east, open: false }
   if (south) return { tiles: south, open: false }
   return null
@@ -334,6 +359,12 @@ export function applyBuild(
   }
   if (mode === "place" && tool === "shop") {
     return placeShop(settlement, cells[0].x, cells[0].y, size, terrain, feature, roads)
+  }
+  if (mode === "place" && tool === "schoolhouse") {
+    return placeSchool(settlement, cells[0].x, cells[0].y, size, terrain, feature, roads)
+  }
+  if (mode === "place" && tool === "grammar-school") {
+    return placeGrammar(settlement, cells[0].x, cells[0].y, size, terrain, feature, roads)
   }
   if (mode === "place" && tool === "construction-office") {
     if (!canBuild(settlement.structures, tool)) return settlement
@@ -592,6 +623,48 @@ function placeShack(
     pending: true,
     removing: false,
     home: preview.tiles,
+  })
+}
+
+function placeSchool(
+  settlement: Settlement,
+  x: number,
+  y: number,
+  size: number,
+  terrain: Uint8Array,
+  feature: Uint8Array,
+  roads: ReadonlySet<number>,
+): Settlement {
+  const preview = shopPreview(x, y, size, terrain, feature, (index) => roads.has(index) || findStructure(settlement, index) !== undefined)
+  if (!preview?.open) return settlement
+  return append(settlement, {
+    kind: "schoolhouse",
+    tiles: [...preview.tiles],
+    fresh: [...preview.tiles],
+    pending: true,
+    removing: false,
+    home: null,
+  })
+}
+
+function placeGrammar(
+  settlement: Settlement,
+  x: number,
+  y: number,
+  size: number,
+  terrain: Uint8Array,
+  feature: Uint8Array,
+  roads: ReadonlySet<number>,
+): Settlement {
+  const preview = grammarPreview(x, y, size, terrain, feature, (index) => roads.has(index) || findStructure(settlement, index) !== undefined)
+  if (!preview?.open) return settlement
+  return append(settlement, {
+    kind: "grammar-school",
+    tiles: [...preview.tiles],
+    fresh: [...preview.tiles],
+    pending: true,
+    removing: false,
+    home: null,
   })
 }
 
