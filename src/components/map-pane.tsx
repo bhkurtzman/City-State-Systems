@@ -316,7 +316,7 @@ export function MapPane({ world, layer, cell, generation, structures, roads, too
                 <CardTitle>No grid yet</CardTitle>
                 <CardDescription>
                   Set the climate and generate a map. This is the ground a city-state would be
-                  planned on: terrain, rivers, lakes, cover, fertility, groundwater, and mineral
+                  planned on: terrain, bedrock, rivers, lakes, cover, fertility, groundwater, and mineral
                   deposits. The same seed rebuilds the same land.
                 </CardDescription>
               </CardHeader>

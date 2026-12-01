@@ -1,6 +1,6 @@
 import { PRESETS, deriveClimate } from "../src/lib/climate"
 import { generateDetailed, generateWorld } from "../src/lib/generate"
-import { Feature, Terrain, type GenerateRequest, type MapSize, type World } from "../src/lib/types"
+import { Bedrock, Feature, Resource, Terrain, type GenerateRequest, type MapSize, type World } from "../src/lib/types"
 
 const failures: string[] = []
 
@@ -30,6 +30,7 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
 function sameWorld(a: World, b: World): boolean {
   return (
     sameBytes(a.terrain, b.terrain) &&
+    sameBytes(a.bedrock, b.bedrock) &&
     sameBytes(a.feature, b.feature) &&
     sameBytes(a.fertility, b.fertility) &&
     sameBytes(a.soilGain, b.soilGain) &&
@@ -73,66 +74,48 @@ function freshDistance(terrain: Uint8Array, width: number): Int16Array {
   return dist
 }
 
-function resourceStats(world: World) {
-  const width = world.size
-  const count = width * width
-  const seen = new Uint8Array(count)
-  const dx = [1, -1, 0, 0]
-  const dy = [0, 0, 1, -1]
-  const spans: number[] = []
-  let seaWith = 0
-  let freshWith = 0
-  let holes = 0
-  for (let i = 0; i < count; i++) {
-    if (world.terrain[i] === Terrain.Sea && world.resourceType[i] !== 0) seaWith++
-    if (world.terrain[i] === Terrain.Fresh && world.resourceType[i] !== 0) freshWith++
-    if (world.terrain[i] === Terrain.Fresh && world.resourceType[i] === 0) {
-      const x = i % width
-      const y = (i / width) | 0
-      const tally = new Map<number, number>()
-      for (let k = 0; k < 4; k++) {
-        const nx = x + dx[k]
-        const ny = y + dy[k]
-        if (nx < 0 || ny < 0 || nx >= width || ny >= width) continue
-        const type = world.resourceType[ny * width + nx]
-        if (type) tally.set(type, (tally.get(type) ?? 0) + 1)
-      }
-      for (const neighbors of tally.values()) if (neighbors >= 3) holes++
-    }
-    const type = world.resourceType[i]
-    if (!type || seen[i]) continue
-    const stack = [i]
-    seen[i] = 1
-    let minX = 0
-    let maxX = 0
-    let minY = 0
-    let maxY = 0
-    minX = width
-    minY = width
-    let area = 0
-    while (stack.length) {
-      const cell = stack.pop()!
-      area++
-      const x = cell % width
-      const y = (cell / width) | 0
-      if (x < minX) minX = x
-      if (x > maxX) maxX = x
-      if (y < minY) minY = y
-      if (y > maxY) maxY = y
-      for (let k = 0; k < 4; k++) {
-        const nx = x + dx[k]
-        const ny = y + dy[k]
-        if (nx < 0 || ny < 0 || nx >= width || ny >= width) continue
-        const neighbor = ny * width + nx
-        if (seen[neighbor] || world.resourceType[neighbor] !== type) continue
-        seen[neighbor] = 1
-        stack.push(neighbor)
-      }
-    }
-    if (area > 20) spans.push(Math.max(maxX - minX, maxY - minY) + 1)
+function hostOk(ore: number, rock: number): boolean {
+  if (ore === Resource.None) return true
+  if (ore === Resource.Iron) return rock === Bedrock.Basalt || rock === Bedrock.Schist
+  if (ore === Resource.Coal) return rock === Bedrock.Shale || rock === Bedrock.Sandstone
+  if (ore === Resource.Copper) {
+    return (
+      rock === Bedrock.Granite ||
+      rock === Bedrock.Schist ||
+      rock === Bedrock.Shale ||
+      rock === Bedrock.Sandstone ||
+      rock === Bedrock.Limestone
+    )
   }
-  const meanSpan = spans.reduce((sum, span) => sum + span, 0) / (spans.length || 1)
-  return { blobs: spans.length, meanSpan, seaWith, freshWith, holes }
+  if (ore === Resource.Bauxite) return rock === Bedrock.Basalt
+  if (ore === Resource.Oil) return rock === Bedrock.Sandstone || rock === Bedrock.Limestone
+  if (ore === Resource.Gold) return rock === Bedrock.Granite || rock === Bedrock.Schist
+  if (ore === Resource.RareEarth) return rock === Bedrock.Granite
+  return false
+}
+
+function geologyStats(world: World) {
+  const rocks = [0, 0, 0, 0, 0, 0, 0, 0]
+  const ores = [0, 0, 0, 0, 0, 0, 0, 0]
+  let missing = 0
+  let badHost = 0
+  let quartziteMisplaced = 0
+  let bareAmount = 0
+  let emptyAmount = 0
+  for (let i = 0; i < world.bedrock.length; i++) {
+    const rock = world.bedrock[i]
+    if (rock < 1 || rock > 7) missing++
+    else rocks[rock]++
+    const terrain = world.terrain[i]
+    if (rock === Bedrock.Quartzite && terrain !== Terrain.Mountain && terrain !== Terrain.Fresh) quartziteMisplaced++
+    const ore = world.resourceType[i]
+    if (ore) ores[ore]++
+    if (ore && !world.resourceAmount[i]) emptyAmount++
+    if (!ore && world.resourceAmount[i]) bareAmount++
+    if (!hostOk(ore, rock)) badHost++
+  }
+  const kinds = rocks.filter((count) => count > 0).length
+  return { rocks, ores, missing, badHost, quartziteMisplaced, bareAmount, emptyAmount, kinds }
 }
 
 function coverStats(world: World) {
@@ -221,12 +204,16 @@ check(
   `Mountain span ${desertRun.diagnostics.maxMountainSpan}`,
 )
 
-const deposits = resourceStats(desertRun.world)
+const deposits = geologyStats(desertRun.world)
+const humidGeology = geologyStats(humidRun.world)
 console.log("deposits", deposits)
-check(deposits.blobs === 4, `Blob count ${deposits.blobs}`)
-check(deposits.meanSpan >= 40 && deposits.meanSpan <= 280, `Blob span ${deposits.meanSpan}`)
-check(deposits.holes <= 1, `Resource holes ${deposits.holes}`)
-check(deposits.seaWith === 0, "A map with no sea still received a sea deposit")
+console.log("humid geology", humidGeology)
+check(deposits.missing === 0 && humidGeology.missing === 0, "A cell has no bedrock")
+check(deposits.kinds >= 2 && humidGeology.kinds >= 2, "A map has fewer than two rocks")
+check(deposits.badHost === 0 && humidGeology.badHost === 0, "A deposit sits in the wrong rock")
+check(deposits.quartziteMisplaced === 0 && humidGeology.quartziteMisplaced === 0, "Quartzite is off a crest")
+check(deposits.bareAmount === 0 && deposits.emptyAmount === 0, "A grade is missing or left on empty ground")
+check(deposits.ores[Resource.Bauxite] === 0, "A dry map grew bauxite")
 check(desertCover.freshFertility === 0 && desertCover.seaGroundwater === 0, "Water fertility or sea groundwater")
 check(humidCover.freshGroundwater === 0, "Open water groundwater is not full")
 
@@ -245,17 +232,9 @@ for (let y = 0; y < coastSize; y++) {
 }
 check(sea > 16000 && sea < 160000, `Coast sea cells ${sea}`)
 check(shoreMax - shoreMin > 60, "Coast is not a rough shoreline")
-let coastSeaResource = 0
-for (let i = 0; i < coastSize * coastSize; i++) {
-  if (coast.world.terrain[i] === Terrain.Sea && coast.world.resourceType[i] !== 0) coastSeaResource++
-}
-let humidFreshResource = 0
-for (let i = 0; i < humidRun.world.resourceType.length; i++) {
-  if (humidRun.world.terrain[i] === Terrain.Fresh && humidRun.world.resourceType[i] !== 0) humidFreshResource++
-}
-console.log("coast deposits", { seaWith: coastSeaResource, humidFreshWith: humidFreshResource })
-check(coastSeaResource > 0, "A coastal map kept every deposit on land")
-check(humidFreshResource > 0, "No river cell kept a mineral")
+const coastGeology = geologyStats(coast.world)
+check(coastGeology.missing === 0 && coastGeology.badHost === 0, "The coastal map broke the rock rules")
+check(coastGeology.quartziteMisplaced === 0, "Coastal quartzite left the crests")
 
 const medium = generateWorld(request("humid-subtropical", 1024))
 check(medium.terrain.length === 1024 * 1024, "Medium map has the wrong length")

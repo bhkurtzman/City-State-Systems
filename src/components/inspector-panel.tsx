@@ -9,7 +9,7 @@ import type { OfficeCrew } from "@/lib/construction"
 import { MONTHLY_HOURS } from "@/lib/roads"
 import type { PropertyLine } from "@/lib/land"
 import { legendFor } from "@/lib/colors"
-import { CELL_M, FEATURE_NAME, RESOURCE_NAME, TERRAIN_NAME, type FeatureId, type LayerId, type ResourceId, type TerrainId, type World } from "@/lib/types"
+import { BEDROCK_NAME, CELL_M, FEATURE_NAME, RESOURCE_NAME, TERRAIN_NAME, type BedrockId, type FeatureId, type LayerId, type ResourceId, type TerrainId, type World } from "@/lib/types"
 
 type InspectorPanelProps = {
   world: World | null
@@ -43,7 +43,7 @@ export function InspectorPanel({ world, cell, layer, structure, open, onToggle }
       <CardContent>
         {world && cell ? <CellReadout world={world} x={cell.x} y={cell.y} structure={structure} /> : (
           <p className="text-sm leading-relaxed text-muted-foreground">
-            The readout lists terrain, cover, fertility, groundwater, and any mineral under
+            The readout lists terrain, bedrock, cover, fertility, groundwater, and any mineral under
             the pointer. It does not list people. Those records are not on this grid.
           </p>
         )}
@@ -57,6 +57,7 @@ function CellReadout({ world, x, y, structure }: { world: World; x: number; y: n
   const index = y * world.size + x
   const terrain = world.terrain[index] as TerrainId
   const feature = world.feature[index] as FeatureId
+  const rock = world.bedrock[index] as BedrockId
   const resource = world.resourceType[index] as ResourceId
   const amount = world.resourceAmount[index]
   return (
@@ -64,6 +65,7 @@ function CellReadout({ world, x, y, structure }: { world: World; x: number; y: n
       <Row label="Cell" value={`${x}, ${y}`} />
       <Row label="Position" value={`${x * CELL_M} m east, ${y * CELL_M} m south`} />
       <Row label="Terrain" value={TERRAIN_NAME[terrain]} />
+      <Row label="Bedrock" value={BEDROCK_NAME[rock] ?? "—"} />
       <Row label="Feature" value={feature === 0 ? "—" : FEATURE_NAME[feature]} />
       <Row label="Fertility" value={`${world.fertility[index]}`} />
       <Row label="Groundwater" value={`${world.groundwater[index]}`} />

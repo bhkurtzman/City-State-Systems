@@ -25,19 +25,30 @@ export const Feature = {
 
 export const Resource = {
   None: 0,
-  Limestone: 1,
-  Iron: 2,
-  Coal: 3,
-  Copper: 4,
-  Bauxite: 5,
-  Oil: 6,
-  Gold: 7,
-  RareEarth: 8,
+  Iron: 1,
+  Coal: 2,
+  Copper: 3,
+  Bauxite: 4,
+  Oil: 5,
+  Gold: 6,
+  RareEarth: 7,
+} as const
+
+/** Surface bedrock. Lime is read from limestone cells, not from a deposit. */
+export const Bedrock = {
+  Granite: 1,
+  Basalt: 2,
+  Limestone: 3,
+  Sandstone: 4,
+  Shale: 5,
+  Schist: 6,
+  Quartzite: 7,
 } as const
 
 export type TerrainId = (typeof Terrain)[keyof typeof Terrain]
 export type FeatureId = (typeof Feature)[keyof typeof Feature]
 export type ResourceId = (typeof Resource)[keyof typeof Resource]
+export type BedrockId = (typeof Bedrock)[keyof typeof Bedrock]
 
 export const TERRAIN_NAME: Record<TerrainId, string> = {
   [Terrain.Sea]: "Sea",
@@ -59,7 +70,6 @@ export const FEATURE_NAME: Record<FeatureId, string> = {
 
 export const RESOURCE_NAME: Record<ResourceId, string> = {
   [Resource.None]: "None",
-  [Resource.Limestone]: "Limestone",
   [Resource.Iron]: "Iron",
   [Resource.Coal]: "Coal",
   [Resource.Copper]: "Copper",
@@ -67,6 +77,16 @@ export const RESOURCE_NAME: Record<ResourceId, string> = {
   [Resource.Oil]: "Oil",
   [Resource.Gold]: "Gold",
   [Resource.RareEarth]: "Rare earth minerals",
+}
+
+export const BEDROCK_NAME: Record<BedrockId, string> = {
+  [Bedrock.Granite]: "Granite",
+  [Bedrock.Basalt]: "Basalt",
+  [Bedrock.Limestone]: "Limestone",
+  [Bedrock.Sandstone]: "Sandstone",
+  [Bedrock.Shale]: "Shale",
+  [Bedrock.Schist]: "Schist",
+  [Bedrock.Quartzite]: "Quartzite",
 }
 
 export type Coast = "none" | "north" | "south" | "east" | "west"
@@ -106,6 +126,8 @@ export type World = {
   months: MonthClimate[]
   indices: ClimateIndices
   terrain: Uint8Array
+  /** Surface rock. Continues under rivers and the sea. */
+  bedrock: Uint8Array
   feature: Uint8Array
   fertility: Uint8Array
   /** Points a farm has already added to this tile. Stops at 10. */
@@ -115,10 +137,11 @@ export type World = {
   resourceAmount: Uint8Array
 }
 
-export type LayerId = "terrain" | "features" | "fertility" | "groundwater" | "resources"
+export type LayerId = "terrain" | "geology" | "features" | "fertility" | "groundwater" | "resources"
 
 export const LAYERS: { id: LayerId; label: string }[] = [
   { id: "terrain", label: "Terrain" },
+  { id: "geology", label: "Geology" },
   { id: "features", label: "Features" },
   { id: "fertility", label: "Fertility" },
   { id: "groundwater", label: "Groundwater" },

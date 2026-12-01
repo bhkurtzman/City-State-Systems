@@ -15,6 +15,7 @@ scope.onmessage = (event: MessageEvent<GenerateRequest>) => {
     })
     const transfer = [
       world.terrain.buffer,
+      world.bedrock.buffer,
       world.feature.buffer,
       world.fertility.buffer,
       world.soilGain.buffer,

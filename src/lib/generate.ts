@@ -1,6 +1,7 @@
 import { MAX_LATITUDE, climateFactor, deriveClimate, lakeMinDepth } from "@/lib/climate"
 import { clamp, createNoise, hashSeed, mulberry32, smoothstep, type Noise } from "@/lib/noise"
 import {
+  Bedrock,
   Feature,
   Resource,
   SIZES,
@@ -1249,91 +1250,320 @@ function forestReach(annualPrecip: number, span: number): number {
   return Math.max(1, Math.round((2 + 30 * t) * (span / 1024)))
 }
 
-function gaussian(rng: () => number): number {
-  let u = 0
-  let v = 0
-  while (u === 0) u = rng()
-  while (v === 0) v = rng()
-  return Math.sqrt(-2 * Math.log(u)) * Math.cos(Math.PI * 2 * v)
+/** One sedimentary stretch is 6.4 km. A small map crosses about one, not a repeating trio. */
+const BAND_PERIOD = 640
+/** Shield schist belts stay on the shorter period. */
+const SCHIST_PERIOD = 220
+const DOMINANT_SHARE = 0.66
+const SECOND_SHARE = 0.16
+const SEDIMENT = [Bedrock.Shale, Bedrock.Sandstone, Bedrock.Limestone]
+const SHIELD = 0
+const VOLCANIC = 2
+
+type GeologyPlan = {
+  setting: number
+  ca: number
+  sa: number
+  /** Which sediment leads the first stretch. Later stretches rotate. */
+  lead: number
+  schistEnd: number
+  graniteCut: number
+  basaltCut: number
+  pocketCut: number
+  veinCa: number
+  veinSa: number
 }
 
-function placeResources(
+function geologyPlan(seed: number): GeologyPlan {
+  const rng = mulberry32(seed ^ 0x41c64e6d)
+  const setting = Math.floor(rng() * 3)
+  const angle = rng() * Math.PI * 2
+  const vein = rng() * Math.PI * 2
+  return {
+    setting,
+    ca: Math.cos(angle),
+    sa: Math.sin(angle),
+    lead: Math.floor(rng() * 3),
+    schistEnd: 0.22 + rng() * 0.12,
+    graniteCut: 0.72 + rng() * 0.05,
+    basaltCut: 0.46 + rng() * 0.08,
+    pocketCut: 0.8,
+    veinCa: Math.cos(vein),
+    veinSa: Math.sin(vein),
+  }
+}
+
+function mod3(value: number): number {
+  return ((value % 3) + 3) % 3
+}
+
+function sedimentAcross(x: number, y: number, plan: GeologyPlan): number {
+  const warp = (valueNoise(x, y, 220) - 0.5) * 180
+  return x * plan.ca + y * plan.sa + warp
+}
+
+/** The leading rock fills two thirds of the stretch. The other two are thinner beds, and the leader rotates from one stretch to the next. */
+function sedimentRock(x: number, y: number, plan: GeologyPlan): number {
+  const across = sedimentAcross(x, y, plan)
+  const scaled = across / BAND_PERIOD
+  const stretch = Math.floor(scaled)
+  const frac = scaled - stretch
+  const dominant = mod3(stretch + plan.lead)
+  const second = mod3(dominant + 1)
+  const third = mod3(dominant + 2)
+  if (frac < DOMINANT_SHARE) return SEDIMENT[dominant]
+  if (frac < DOMINANT_SHARE + SECOND_SHARE) return SEDIMENT[second]
+  return SEDIMENT[third]
+}
+
+function schistFrac(x: number, y: number, plan: GeologyPlan): number {
+  const warp = (valueNoise(x, y, 96) - 0.5) * 64
+  const across = x * plan.ca + y * plan.sa + warp
+  const scaled = across / SCHIST_PERIOD
+  return scaled - Math.floor(scaled)
+}
+
+/** Cells from the nearest shale-sandstone contact, or a miss when this cell is not on that contact. */
+function shaleSandCells(x: number, y: number, plan: GeologyPlan): number | null {
+  const across = sedimentAcross(x, y, plan)
+  const scaled = across / BAND_PERIOD
+  const stretch = Math.floor(scaled)
+  const frac = scaled - stretch
+  const dominant = mod3(stretch + plan.lead)
+  const second = mod3(dominant + 1)
+  const third = mod3(dominant + 2)
+  const rocks = [SEDIMENT[dominant], SEDIMENT[second], SEDIMENT[third]]
+  const here = frac < DOMINANT_SHARE ? rocks[0] : frac < DOMINANT_SHARE + SECOND_SHARE ? rocks[1] : rocks[2]
+  if (here !== Bedrock.Shale && here !== Bedrock.Sandstone) return null
+  const edges = [0, DOMINANT_SHARE, DOMINANT_SHARE + SECOND_SHARE]
+  let best = Infinity
+  for (let k = 0; k < 3; k++) {
+    const left = rocks[(k + 2) % 3]
+    const right = rocks[k]
+    const contact =
+      (left === Bedrock.Shale && right === Bedrock.Sandstone) ||
+      (left === Bedrock.Sandstone && right === Bedrock.Shale)
+    if (!contact) continue
+    let delta = frac - edges[k]
+    delta -= Math.floor(delta)
+    if (delta > 0.5) delta -= 1
+    const cells = Math.abs(delta) * BAND_PERIOD
+    if (cells < best) best = cells
+  }
+  if (here === Bedrock.Shale && best <= 12) return best
+  if (here === Bedrock.Sandstone && best <= 8) return best
+  return null
+}
+
+/** Sea is treated as low ground so the bands continue offshore. */
+function groundForm(landform: Uint8Array, index: number): number {
+  const form = landform[index]
+  return form === Terrain.Sea ? Terrain.Flat : form
+}
+
+/**
+ * A seed is a shield, a folded basin, or a basalt sheet.
+ * Shield ground is granite, with schist belts and a little sediment on the flats.
+ * Folded ground is a shale, sandstone, and limestone stack. Hills outside a granite
+ * province are schist. Mountain crests outside that province are quartzite, and a
+ * crest inside it stays granite. Basalt caps the volcanic sheet and stops at granite
+ * and at those crests.
+ */
+function placeBedrock(width: number, height: number, seed: number, landform: Uint8Array): Uint8Array {
+  const plan = geologyPlan(seed)
+  const bedrock = new Uint8Array(width * height)
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x
+      const form = groundForm(landform, i)
+      bedrock[i] = bedrockAt(x, y, form, plan)
+    }
+  }
+  return bedrock
+}
+
+function bedrockAt(x: number, y: number, form: number, plan: GeologyPlan): number {
+  if (plan.setting === SHIELD) {
+    let rock = schistFrac(x, y, plan) < plan.schistEnd ? Bedrock.Schist : Bedrock.Granite
+    if (form === Terrain.Flat && valueNoise(x + 20, y + 700, 240) > plan.pocketCut) rock = sedimentRock(x, y, plan)
+    return rock
+  }
+  const inGranite = valueNoise(x + 400, y + 80, 150) > plan.graniteCut
+  let rock = Bedrock.Shale
+  if (inGranite) rock = Bedrock.Granite
+  else if (form === Terrain.Mountain) rock = Bedrock.Quartzite
+  else if (form === Terrain.Hill) rock = Bedrock.Schist
+  else rock = sedimentRock(x, y, plan)
+  if (plan.setting === VOLCANIC && rock !== Bedrock.Granite && form !== Terrain.Mountain) {
+    if (valueNoise(x + 90, y + 500, 340) > plan.basaltCut) rock = Bedrock.Basalt
+  }
+  return rock
+}
+
+function rockFertility(rock: number, form: number, nearWater: boolean): number {
+  let shift = 0
+  if (rock === Bedrock.Basalt) shift = 14
+  else if (rock === Bedrock.Shale) shift = form === Terrain.Flat ? 6 : 0
+  else if (rock === Bedrock.Limestone) shift = form === Terrain.Hill || form === Terrain.Mountain ? -8 : 4
+  else if (rock === Bedrock.Sandstone) shift = -6
+  else if (rock === Bedrock.Schist) shift = -8
+  else if (rock === Bedrock.Granite) shift = -10
+  else if (rock === Bedrock.Quartzite) shift = -14
+  if (shift < 0 && nearWater) shift *= 0.5
+  return shift
+}
+
+function rockGroundwater(rock: number, nearWater: boolean): number {
+  if (rock === Bedrock.Basalt) return 8
+  if (rock === Bedrock.Shale) return -12
+  if (rock === Bedrock.Limestone) return nearWater ? 16 : -8
+  if (rock === Bedrock.Sandstone) return 18
+  if (rock === Bedrock.Schist) return -10
+  if (rock === Bedrock.Granite) return -12
+  if (rock === Bedrock.Quartzite) return -14
+  return 0
+}
+
+/** A vein is a few cells wide. `keep` is the share of each stretch that is left empty. */
+function veinOpen(across: number, period: number, halfCells: number): boolean {
+  const scaled = across / period
+  let frac = scaled - Math.floor(scaled)
+  if (frac > 0.5) frac = 1 - frac
+  return frac < halfCells / period
+}
+
+function veinHit(across: number, along: number, period: number, halfCells: number, keep: number, salt: number): boolean {
+  if (!veinOpen(across, period, halfCells)) return false
+  return hash01(Math.floor(along / 180), salt) > keep
+}
+
+/**
+ * Habits replace the old weighted blobs. Common blankets are written first and a
+ * rarer habit keeps a shared cell. Limestone is the bedrock, so it is not a deposit.
+ * Oil is a field in sandstone or limestone wherever the map also has shale, richer
+ * nearer that shale. Iron and bauxite spread onto flat ground. Bauxite needs a
+ * semi-humid climate or wetter. Copper is a body on the granite edge. A gold stretch
+ * may carry a parallel vein. Rare earths are a thin vein or a rare body in granite.
+ */
+function placeDeposits(
   width: number,
   height: number,
   seed: number,
+  landform: Uint8Array,
+  bedrock: Uint8Array,
+  aridity: number,
 ): { type: Uint8Array; amount: Uint8Array } {
+  const plan = geologyPlan(seed)
   const n = width * height
   const type = new Uint8Array(n)
   const amount = new Uint8Array(n)
-  const claim = new Float32Array(n)
-  claim.fill(2)
-  const rng = mulberry32(seed ^ 0x51ed9e2d)
-  const weights = [0, 5, 5, 5, 2, 2, 2, 1, 1]
-  const common = [Resource.Limestone, Resource.Iron, Resource.Coal]
-  const uncommon = [Resource.Copper, Resource.Bauxite, Resource.Oil]
-  const ci = Math.floor(rng() * common.length)
-  const ui = Math.floor(rng() * uncommon.length)
-  const swapped = weights[common[ci]]
-  weights[common[ci]] = weights[uncommon[ui]]
-  weights[uncommon[ui]] = swapped
-  const totalWeight = weights.reduce((sum, weight) => sum + weight, 0)
-  const pick = () => {
-    let roll = rng() * totalWeight
-    for (let id = 1; id < weights.length; id++) {
-      roll -= weights[id]
-      if (roll <= 0) return id
-    }
-    return Resource.Limestone
+  const shale = new Uint8Array(n)
+  const granite = new Uint8Array(n)
+  let shaleCells = 0
+  for (let i = 0; i < n; i++) {
+    if (bedrock[i] === Bedrock.Shale) {
+      shale[i] = 1
+      shaleCells++
+    } else if (bedrock[i] === Bedrock.Granite) granite[i] = 1
   }
-  const blobCount = Math.max(1, Math.round((width * height) / (256 * 256)))
-  const centers: { x: number; y: number; type: number; scale: number }[] = []
-  let sep = 76 * (width / 256)
-  let guard = 0
-  while (centers.length < blobCount && guard < 12000) {
-    guard++
-    const x = Math.floor(rng() * width)
-    const y = Math.floor(rng() * height)
-    let clear = true
-    for (const center of centers) {
-      const dx = center.x - x
-      const dy = center.y - y
-      if (dx * dx + dy * dy < sep * sep) {
-        clear = false
-        break
+  const shaleDist = edt(shale, width, height)
+  const graniteDist = edt(granite, width, height)
+  const outside = new Uint8Array(n)
+  for (let i = 0; i < n; i++) if (!granite[i]) outside[i] = 1
+  const insideDist = edt(outside, width, height)
+  const laterite = aridity >= 0.8
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x
+      const rock = bedrock[i]
+      const form = groundForm(landform, i)
+      let ore = 0
+      let grade = 0
+      if (rock === Bedrock.Basalt && form !== Terrain.Mountain) {
+        const field = valueNoise(x + 11, y + 19, 220)
+        if (field > 0.8) {
+          ore = Resource.Iron
+          grade = 50 + 40 * ((field - 0.8) / 0.2)
+        }
+      } else if (rock === Bedrock.Schist && form !== Terrain.Mountain) {
+        const field = valueNoise(x + 17, y + 23, 150)
+        if (field > 0.88) {
+          ore = Resource.Iron
+          grade = 46 + 36 * ((field - 0.88) / 0.12)
+        }
       }
-    }
-    if (!clear) {
-      if (guard % 500 === 0) sep *= 0.86
-      continue
-    }
-    // Current outline is the low end. A normal draw reaches about five times that.
-    const scale = clamp(3 + gaussian(rng), 1, 5)
-    centers.push({ x, y, type: pick(), scale })
-  }
-  const noise = createNoise(seed ^ 0x27d4eb2f)
-  for (const center of centers) {
-    const reach = Math.ceil(center.scale * 26 * 1.08)
-    const x0 = Math.max(0, center.x - reach)
-    const x1 = Math.min(width - 1, center.x + reach)
-    const y0 = Math.max(0, center.y - reach)
-    const y1 = Math.min(height - 1, center.y + reach)
-    for (let y = y0; y <= y1; y++) {
-      for (let x = x0; x <= x1; x++) {
-        const i = y * width + x
-        const dx = x - center.x
-        const dy = y - center.y
-        const dist = Math.hypot(dx, dy)
-        const nominal = center.scale * 26
-        const px = dist === 0 ? center.x : center.x + (dx / dist) * nominal
-        const py = dist === 0 ? center.y : center.y + (dy / dist) * nominal
-        const warp = noise.simplex(px / 16, py / 16)
-        const radius = nominal * (0.88 + 0.2 * (warp * 0.5 + 0.5))
-        if (dist > radius) continue
-        const norm = dist / radius
-        if (norm >= claim[i]) continue
-        claim[i] = norm
-        type[i] = center.type
-        amount[i] = u8(46 + 54 * (1 - norm))
+      if (laterite && rock === Bedrock.Basalt && form !== Terrain.Mountain) {
+        const field = valueNoise(x + 31, y + 47, 210)
+        if (field > 0.88) {
+          ore = Resource.Bauxite
+          grade = 48 + 40 * ((field - 0.88) / 0.12)
+        }
+      }
+      if (rock === Bedrock.Shale && form === Terrain.Flat) {
+        const field = valueNoise(x + 8, y + 40, 220)
+        if (field > 0.88) {
+          ore = Resource.Coal
+          grade = 50 + 35 * ((field - 0.88) / 0.12)
+        }
+      }
+      if ((rock === Bedrock.Shale || rock === Bedrock.Sandstone) && form !== Terrain.Mountain) {
+        const seam = shaleSandCells(x, y, plan)
+        if (seam !== null) {
+          const along = -x * plan.sa + y * plan.ca
+          if (hash01(Math.floor(along / 160), 17) > 0.72) {
+            ore = Resource.Coal
+            grade = 55 + 40 * (1 - seam / 12)
+          }
+        }
+      }
+      if (shaleCells > 0 && (rock === Bedrock.Sandstone || rock === Bedrock.Limestone) && form !== Terrain.Mountain) {
+        const field = valueNoise(x + 53, y + 71, 300)
+        if (field > 0.84) {
+          const near = 1 - clamp(shaleDist[i] / 180, 0, 1)
+          ore = Resource.Oil
+          grade = 38 + 57 * near
+        }
+      }
+      const copperHost =
+        rock === Bedrock.Granite ||
+        rock === Bedrock.Schist ||
+        rock === Bedrock.Shale ||
+        rock === Bedrock.Sandstone ||
+        rock === Bedrock.Limestone
+      const contactDist = rock === Bedrock.Granite ? insideDist[i] : graniteDist[i]
+      if (copperHost && contactDist > 0 && contactDist <= 40 && valueNoise(x + 5, y + 9, 200) > 0.88) {
+        ore = Resource.Copper
+        grade = 82 - contactDist * 0.7
+      }
+      if (rock === Bedrock.Granite || rock === Bedrock.Schist) {
+        const across = x * plan.veinCa + y * plan.veinSa
+        const along = -x * plan.veinSa + y * plan.veinCa
+        const veinWarp = (valueNoise(x + 3, y + 8, 42) - 0.5) * 36
+        const segment = Math.floor(along / 180)
+        const kept = hash01(segment, 21) > 0.45
+        if (kept && veinOpen(across + veinWarp, 320, 1.5)) {
+          ore = Resource.Gold
+          grade = 88
+        }
+        if (kept && hash01(segment, 90) > 0.5 && veinOpen(across + veinWarp + 50, 320, 1.5)) {
+          ore = Resource.Gold
+          grade = 88
+        }
+        if (rock === Bedrock.Granite && veinHit(across + veinWarp + 400, along, 960, 1.5, 0.8, 44)) {
+          ore = Resource.RareEarth
+          grade = 92
+        }
+      }
+      if (rock === Bedrock.Granite && form !== Terrain.Mountain) {
+        const field = valueNoise(x + 70, y + 15, 200)
+        if (field > 0.9) {
+          ore = Resource.RareEarth
+          grade = 94
+        }
+      }
+      if (ore) {
+        type[i] = ore
+        amount[i] = u8(clamp(grade, 1, 100))
       }
     }
   }
@@ -1625,6 +1855,7 @@ export function generateDetailed(
   }
 
   onProgress?.(0.82, "Measuring soil and water")
+  const bedrock = placeBedrock(width, height, seed, landform)
   const distance = edt(fresh, width, height)
   const fertility = new Uint8Array(n)
   const soilGain = new Uint8Array(n)
@@ -1644,6 +1875,8 @@ export function generateDetailed(
     if (feature[i] === Feature.Wetland) waterScore += 22
     if (distance[i] <= 36) waterScore += 28 * (1 - distance[i] / 36)
     if (landform[i] === Terrain.Mountain) waterScore -= 10
+    const nearWater = distance[i] <= 18
+    waterScore += rockGroundwater(bedrock[i], nearWater)
     groundwater[i] = u8(clamp(waterScore, 0, 100))
 
     const flatBonus = 20 * clamp(1 - slope[i] / HILL_SLOPE, 0, 1)
@@ -1662,11 +1895,14 @@ export function generateDetailed(
       if (cover === Feature.Prairie) soil += 10
       else if (cover === Feature.Woodland || cover === Feature.Wetland) soil += 5
     }
+    // The rock shift is inside the climate scale, so a dry map stays poor on every rock.
+    // A negative shift is halved within 180 m of fresh water.
+    soil += rockFertility(bedrock[i], landform[i], nearWater)
     fertility[i] = u8(clamp(soil * factor, 0, 100))
   }
 
   onProgress?.(0.92, "Placing deposits")
-  const resources = placeResources(width, height, seed)
+  const resources = placeDeposits(width, height, seed, landform, bedrock, indices.aridity)
   onProgress?.(1, "Map ready")
 
   const terrainCounts = [0, 0, 0, 0, 0]
@@ -1685,6 +1921,7 @@ export function generateDetailed(
     months,
     indices,
     terrain,
+    bedrock,
     feature,
     fertility,
     soilGain,

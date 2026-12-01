@@ -1,7 +1,9 @@
 import {
+  Bedrock,
   Feature,
   Resource,
   Terrain,
+  type BedrockId,
   type FeatureId,
   type LayerId,
   type ResourceId,
@@ -31,7 +33,6 @@ const FEATURE_RGB: Record<FeatureId, RGB> = {
 
 const RESOURCE_RGB: Record<ResourceId, RGB> = {
   [Resource.None]: [232, 226, 214],
-  [Resource.Limestone]: [214, 208, 196],
   [Resource.Iron]: [176, 84, 48],
   [Resource.Coal]: [42, 42, 46],
   [Resource.Copper]: [198, 114, 58],
@@ -39,6 +40,16 @@ const RESOURCE_RGB: Record<ResourceId, RGB> = {
   [Resource.Oil]: [46, 58, 78],
   [Resource.Gold]: [214, 168, 42],
   [Resource.RareEarth]: [122, 82, 168],
+}
+
+const BEDROCK_RGB: Record<BedrockId, RGB> = {
+  [Bedrock.Granite]: [186, 144, 132],
+  [Bedrock.Basalt]: [54, 58, 64],
+  [Bedrock.Limestone]: [226, 220, 200],
+  [Bedrock.Sandstone]: [194, 146, 82],
+  [Bedrock.Shale]: [88, 94, 102],
+  [Bedrock.Schist]: [108, 122, 96],
+  [Bedrock.Quartzite]: [168, 176, 188],
 }
 
 export type Swatch = { label: string; hex: string }
@@ -74,6 +85,9 @@ export function sampleCell(world: World, layer: LayerId, index: number): RGB {
     if (terrain === Terrain.Sea && resource === 0) return [176, 196, 206]
     return RESOURCE_RGB[resource as ResourceId] ?? RESOURCE_RGB[Resource.None]
   }
+  if (layer === "geology") {
+    return BEDROCK_RGB[world.bedrock[index] as BedrockId] ?? BEDROCK_RGB[Bedrock.Granite]
+  }
   if (terrain === Terrain.Sea) return TERRAIN_RGB[Terrain.Sea]
   if (terrain === Terrain.Fresh && layer !== "terrain") return TERRAIN_RGB[Terrain.Fresh]
   if (layer === "terrain") return TERRAIN_RGB[terrain as TerrainId]
@@ -103,6 +117,20 @@ export function legendFor(layer: LayerId): { swatches: Swatch[]; note?: string }
         { label: "Flat", hex: hex(TERRAIN_RGB[Terrain.Flat]) },
         { label: "Hill", hex: hex(TERRAIN_RGB[Terrain.Hill]) },
         { label: "Mountain", hex: hex(TERRAIN_RGB[Terrain.Mountain]) },
+      ],
+    }
+  }
+  if (layer === "geology") {
+    return {
+      note: "A seed is a shield, a folded basin, or a basalt sheet. One sediment fills most of a stretch, and the other two are thinner beds. Mountain crests outside a granite province are quartzite. Rivers and the sea keep the rock color.",
+      swatches: [
+        { label: "Granite", hex: hex(BEDROCK_RGB[Bedrock.Granite]) },
+        { label: "Schist", hex: hex(BEDROCK_RGB[Bedrock.Schist]) },
+        { label: "Quartzite", hex: hex(BEDROCK_RGB[Bedrock.Quartzite]) },
+        { label: "Basalt", hex: hex(BEDROCK_RGB[Bedrock.Basalt]) },
+        { label: "Limestone", hex: hex(BEDROCK_RGB[Bedrock.Limestone]) },
+        { label: "Sandstone", hex: hex(BEDROCK_RGB[Bedrock.Sandstone]) },
+        { label: "Shale", hex: hex(BEDROCK_RGB[Bedrock.Shale]) },
       ],
     }
   }
@@ -138,9 +166,8 @@ export function legendFor(layer: LayerId): { swatches: Swatch[]; note?: string }
     }
   }
   return {
-    note: "Each blob is one mineral. A deposit continues under a river and under the sea.",
+    note: "Seams, basins, bodies, and veins follow the rock. A rarer deposit keeps a shared cell. The percentage is the grade.",
     swatches: [
-      { label: "Limestone", hex: hex(RESOURCE_RGB[Resource.Limestone]) },
       { label: "Iron", hex: hex(RESOURCE_RGB[Resource.Iron]) },
       { label: "Coal", hex: hex(RESOURCE_RGB[Resource.Coal]) },
       { label: "Copper", hex: hex(RESOURCE_RGB[Resource.Copper]) },
