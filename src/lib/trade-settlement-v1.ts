@@ -1,6 +1,6 @@
 /**
- * Previous per-ton settlement, kept so the flat-fee payments can be put back.
- * Nothing here runs. Stage 1 replaced it in `src/lib/trade.ts`.
+ * Previous per-ton flat fee. Nothing here runs.
+ * The live payment is the gap between the foreign price and the town price, then the haul.
  *
  * An export paid the seller the foreign price minus the post's flat fee, and paid
  * that flat fee to the trader. The sold ledger recorded the seller's bid.

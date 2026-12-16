@@ -122,7 +122,7 @@ export function legendFor(layer: LayerId): { swatches: Swatch[]; note?: string }
   }
   if (layer === "geology") {
     return {
-      note: "A seed is a shield, a folded basin, or a basalt sheet. One sediment fills most of a stretch, and the other two are thinner beds. Mountain crests outside a granite province are quartzite. Rivers and the sea keep the rock color.",
+      note: "A seed is a shield, a folded basin, or a basalt sheet. Shield ground is granite with one or two schist belts, and each flat basin is a single sediment. A folded map keeps sediment except for a granite intrusion in the hills and the schist around it. Mountain crests outside that granite are quartzite. A basalt sheet covers the flats, hills, and crests, with a window of one older rock in the low ground. Rivers and the sea keep the rock color.",
       swatches: [
         { label: "Granite", hex: hex(BEDROCK_RGB[Bedrock.Granite]) },
         { label: "Schist", hex: hex(BEDROCK_RGB[Bedrock.Schist]) },

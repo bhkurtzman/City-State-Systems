@@ -14,19 +14,19 @@ export const CARAVAN_HOURS = 1500
 const YEARLY_HOURS = 1200
 const HIRE_MIN_AGE = 18
 const OUT_ONE = 20
-const OUT_TWO = 40
+const OUT_TWO = 30
 
 const BUILD: readonly { good: Good; hundredths: number }[] = [
   { good: "lumber", hundredths: 4000 },
-  { good: "steel-parts", hundredths: 40 },
+  { good: "iron-parts", hundredths: 40 },
   { good: "wagon-parts", hundredths: 100 },
 ]
 
-/** One operating year with no teamsters yet: 5 t of grain, 0.01 t of leather, 0.01 t of tools, 0.1 t of wagon parts, 1 t of barrels, and 3 t of livestock. The livestock is bought, not granted. Family food is not included. */
+/** One operating year: 4 t of grain, 0.01 t of leather, 0.01 t of tools, 0.1 t of wagon parts, 1 t of barrels, and 3 t of livestock. The livestock is bought, not granted. Family food is not included. Grain burned on the road is charged per ton shipped. */
 const OPERATING: readonly { good: Good; hundredths: number }[] = [
-  { good: "grain", hundredths: 500 },
+  { good: "grain", hundredths: 400 },
   { good: "leather", hundredths: 1 },
-  { good: "steel-tools", hundredths: 1 },
+  { good: "iron-tools", hundredths: 1 },
   { good: "wagon-parts", hundredths: 10 },
   { good: "barrels", hundredths: 100 },
   { good: "livestock", hundredths: 300 },
@@ -77,10 +77,10 @@ export function caravanGoal(house: CaravanHouse): number {
   return CARAVAN_HOURS + (house.clearHours ?? 0)
 }
 
-/** Tons each way. A sound road is 2 t, plus 2 t for each man. A broken road is 1 t, plus 1 t for each man. */
+/** Tons each way. A sound road is 2 t, plus 1 t for each man. A broken road is 1 t, plus 1 t for each man. */
 export function wayTons(staff: number, linked: boolean): number {
   const hands = Math.max(0, Math.min(2, staff))
-  return linked ? 2 + 2 * hands : 1 + hands
+  return linked ? 2 + hands : 1 + hands
 }
 
 export function isOpen(house: CaravanHouse): boolean {
@@ -202,7 +202,8 @@ export function openCaps(
 /**
  * Keep men who still have no house job. In December the owner pays each man
  * the E1 wage. In January, a full year on a sound road sets the seats: 20 t
- * outbound hires the first, 40 t the second, and a quieter year drops the newest.
+ * outbound hires the first, 30 t the second. A year under the line that hired
+ * a man drops the newest.
  * Open seats are filled every month.
  */
 export function staffCaravans(

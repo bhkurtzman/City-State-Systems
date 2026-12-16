@@ -11,7 +11,7 @@ const TON = 100
 
 const BUILD: readonly { good: Good; hundredths: number }[] = [
   { good: "lumber", hundredths: 1200 },
-  { good: "steel-parts", hundredths: 10 },
+  { good: "iron-parts", hundredths: 10 },
 ]
 
 export type RetailSpecialty = "baker" | "grocer" | "butcher" | "hardware" | "draper"
@@ -29,8 +29,8 @@ export const RETAIL_LINE: Record<RetailSpecialty, Partial<Record<Good, number>>>
   baker: { grain: 500 },
   grocer: { fruit: 800, vegetables: 800, spices: 100, salt: 200 },
   butcher: { meat: 200, fish: 200, dairy: 400 },
-  hardware: { "steel-tools": 200, "steel-parts": 100, barrels: 100 },
-  draper: { clothing: 200, leather: 100, textiles: 100 },
+  hardware: { "iron-tools": 200, "iron-parts": 100, barrels: 100 },
+  draper: { clothing: 200, leather: 100, shoes: 100, textiles: 100 },
 }
 
 export const RETAIL_ORDER: readonly RetailSpecialty[] = ["baker", "grocer", "butcher", "hardware", "draper"]

@@ -2,7 +2,7 @@
 
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { BASIC_BUILDINGS, BUILD_CAP, FARMSTEAD_CAP, canBuild, type BuildTool, type Structure } from "@/lib/buildings"
+import { BASIC_BUILDINGS, BUILD_CAP, FARMSTEAD_CAP, FARMSTEAD_MIN, canBuild, type BuildTool, type Structure } from "@/lib/buildings"
 import { cn } from "@/lib/utils"
 
 export type FarmDraw = "draw" | "rect"
@@ -10,7 +10,7 @@ export type FarmDraw = "draw" | "rect"
 const BUILD_INFO: Partial<Record<BuildTool, { name: string; detail: string }>> = {
   farmstead: {
     name: "Farmstead",
-    detail: "No materials. A dry 1×2 house is placed when the month advances. Up to 2,000 tiles. Crops, pasture, woods, and fish come from the tiles.",
+    detail: "No materials. A dry 1×2 house is placed when the month advances. 20 to 1,200 tiles. Grain, pasture, woods, and fish come from the tiles.",
   },
   shack: {
     name: "Shack",
@@ -18,11 +18,11 @@ const BUILD_INFO: Partial<Record<BuildTool, { name: string; detail: string }>> =
   },
   "construction-office": {
     name: "Construction Office",
-    detail: "A 3×3 state building on dry ground. One per town. Each laborer gives 100 man-hours a month. A staffed office keeps lumber and steel parts.",
+    detail: "A 3×3 state building on dry ground. One per town. Each laborer gives 100 man-hours a month. A staffed office keeps lumber and iron parts.",
   },
   "trading-post": {
     name: "Trading Post",
-    detail: "A 2×2 post. Up to three. Moves 1 t each way per month. Takes 3 t of grain in November. In January, a 5% chance to use 0.1 t of leather and a 5% chance to use 0.1 t of steel tools. Keeps 3 t of livestock and, in July, has a 15% chance to use 1 t.",
+    detail: "A 2×2 post. Up to three. Moves 1 t each way per month. Takes 3 t of grain in November. Buys a ton of fuel grain from a farm when the bin falls under 0.3 t. Each ton shipped either way uses 0.3 t of that grain and pays $100. In January, a 5% chance to use 0.1 t of leather and a 5% chance to use 0.1 t of iron tools. Keeps 3 t of livestock and, in July, has a 15% chance to use 1 t.",
   },
   market: {
     name: "Market",
@@ -38,27 +38,27 @@ const BUILD_INFO: Partial<Record<BuildTool, { name: string; detail: string }>> =
   },
   "wooden-bridge": {
     name: "Wooden Bridge",
-    detail: "A straight line on sea or fresh water. Each tile must touch land, so a crossing wider than two tiles is refused. 300 man-hours, 5 t of lumber, and 0.1 t of steel parts per tile.",
+    detail: "A straight line on sea or fresh water. Each tile must touch land, so a crossing wider than two tiles is refused. 300 man-hours, 5 t of lumber, and 0.1 t of iron parts per tile.",
   },
   workshop: {
     name: "Workshop",
-    detail: "800 man-hours, 20 t of lumber, and 0.3 t of steel parts. Woods add clearing time. Sawmill, blacksmith, smokehouse, creamery, brewer, cooper, or tanner.",
+    detail: "800 man-hours, 20 t of lumber, and 0.3 t of iron parts. Woods add clearing time. Sawmill, blacksmith, smokehouse, creamery, brewer, cooper, or tanner.",
   },
   shop: {
     name: "Shop",
-    detail: "500 man-hours, 12 t of lumber, and 0.1 t of steel parts. Woods add clearing time. Baker, grocer, butcher, hardware, or draper.",
+    detail: "500 man-hours, 12 t of lumber, and 0.1 t of iron parts. Woods add clearing time. Baker, grocer, butcher, hardware, or draper.",
   },
   schoolhouse: {
     name: "Schoolhouse",
-    detail: "A state 1×2. 500 man-hours, 12 t of lumber, and 0.1 t of steel parts, paid from the treasury. Teaches twenty boys, ages 6–12. One literate teacher at the E2 wage.",
+    detail: "A state 1×2. 500 man-hours, 12 t of lumber, and 0.1 t of iron parts, paid from the treasury. Teaches twenty boys, ages 6–12. One literate teacher at the E2 wage.",
   },
   "grammar-school": {
     name: "Grammar School",
-    detail: "A state 1×3. 700 man-hours, 16 t of lumber, and 0.1 t of steel parts, paid from the treasury. Teaches thirty literate boys, ages 13–17. One headmaster at the E3 wage.",
+    detail: "A state 1×3. 700 man-hours, 16 t of lumber, and 0.1 t of iron parts, paid from the treasury. Teaches thirty literate boys, ages 13–17. One headmaster at the E3 wage.",
   },
   "caravan-house": {
     name: "Caravan House",
-    detail: "A 2×3 house. 1,500 man-hours, 40 t of lumber, 0.4 t of steel parts, and 1 t of wagon parts. Hauls goods once a finished road reaches the map edge. Buys 3 t of livestock and, in July, has a 15% chance to use 1 t.",
+    detail: "A 2×3 house. 1,500 man-hours, 40 t of lumber, 0.4 t of iron parts, and 1 t of wagon parts. Hauls goods once a finished road reaches the map edge. Takes 4 t of grain in November. Buys a ton of fuel grain from a farm when the bin falls under 1 t. Each ton shipped either way uses 0.3 t of that grain and pays $100. Buys 3 t of livestock and, in July, has a 15% chance to use 1 t.",
   },
 }
 
@@ -147,7 +147,7 @@ function farmPlot(northSouth: string, eastWest: string): { label: string; over: 
   if (tiles < 1) return null
   const hectares = tiles / 100
   const hectareText = hectares.toLocaleString("en-US", { maximumFractionDigits: 2 })
-  return { label: `${tiles.toLocaleString("en-US")} tiles, ${hectareText} ha`, over: tiles > FARMSTEAD_CAP }
+  return { label: `${tiles.toLocaleString("en-US")} tiles, ${hectareText} ha`, over: tiles < FARMSTEAD_MIN || tiles > FARMSTEAD_CAP }
 }
 
 export function CategoryBar({

@@ -23,7 +23,7 @@ const EXAM_STILL_AHEAD = new Set([6, 7, 8])
 
 const BUILD: readonly { good: Good; hundredths: number }[] = [
   { good: "lumber", hundredths: 1600 },
-  { good: "steel-parts", hundredths: 10 },
+  { good: "iron-parts", hundredths: 10 },
 ]
 
 export type GrammarSchool = {

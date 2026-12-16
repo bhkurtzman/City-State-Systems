@@ -124,6 +124,8 @@ export type World = {
   coast: Coast
   latitude: number
   months: MonthClimate[]
+  /** Hundredths of salt a coastal farm receives each April. Fixed when the map is built. */
+  saltYield: number
   indices: ClimateIndices
   terrain: Uint8Array
   /** Surface rock. Continues under rivers and the sea. */

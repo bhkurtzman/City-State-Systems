@@ -173,7 +173,7 @@ export function temperaturesForLatitude(
 
 /**
  * This month's rainfall divided by its Thornthwaite PET.
- * The annual index in deriveClimate is unchanged; salt uses the month.
+ * The annual index in deriveClimate is unchanged.
  */
 export function monthAridity(latitude: number, monthsIn: MonthClimate[], index: number): number {
   if (index < 0 || index > 11 || monthsIn.length < 12) return 99
@@ -188,6 +188,26 @@ export function monthAridity(latitude: number, monthsIn: MonthClimate[], index: 
   const pet = unadjusted * (DAYS[index] / 30) * (hours / 12)
   if (pet < 1) return clean[index].precip > 0 ? 99 : 0
   return clean[index].precip / pet
+}
+
+/** Hundredths of salt one coastal farm receives each April. A month at or below 0°C adds nothing. */
+export function seaSaltYield(latitude: number, monthsIn: MonthClimate[]): number {
+  let hundredths = 0
+  for (let month = 0; month < 12; month++) {
+    const row = monthsIn[month]
+    if (!row) continue
+    const clean = sanitizeMonth(row)
+    if ((clean.high + clean.low) / 2 <= 0) continue
+    hundredths += saltHundredths(monthAridity(latitude, monthsIn, month))
+  }
+  return hundredths
+}
+
+function saltHundredths(aridity: number): number {
+  if (aridity < 0.5) return 10
+  if (aridity < 1) return 5
+  if (aridity < 1.2) return 2
+  return 0
 }
 
 export function sanitizeMonth(month: MonthClimate): MonthClimate {

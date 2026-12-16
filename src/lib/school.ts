@@ -21,7 +21,7 @@ const BOY_MAX_AGE = 12
 
 const BUILD: readonly { good: Good; hundredths: number }[] = [
   { good: "lumber", hundredths: 1200 },
-  { good: "steel-parts", hundredths: 10 },
+  { good: "iron-parts", hundredths: 10 },
 ]
 
 export type SchoolHouse = {

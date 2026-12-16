@@ -1,7 +1,8 @@
 import { Feature, Terrain } from "@/lib/types"
 
-/** A settled farmstead stays within this many tiles. A larger draft is outlined and dropped. */
-export const FARMSTEAD_CAP = 2000
+/** A new farmstead settles inside this range. A pending draft outside it is dropped. */
+export const FARMSTEAD_MIN = 20
+export const FARMSTEAD_CAP = 1200
 
 export type PlopKind = "trading-post" | "workshop" | "market" | "sawpit" | "shop"
 export type StructureKind = "farmstead" | "shack" | "construction-office" | "caravan-house" | "schoolhouse" | "grammar-school" | PlopKind
@@ -177,7 +178,7 @@ export type OfficePreview = { tiles: number[]; open: boolean }
 /**
  * On-map cells of a rectangle with the click as the northwest corner.
  * North–south is the row count and east–west is the column count.
- * Null when a side is below 1 or the full rectangle is over 2,000 tiles.
+ * Null when a side is below 1 or the full rectangle is outside 20 to 1,200 tiles.
  * Roads and buildings are not checked here.
  */
 export function farmRect(
@@ -188,7 +189,8 @@ export function farmRect(
   size: number,
 ): { x: number; y: number }[] | null {
   if (!Number.isInteger(northSouth) || !Number.isInteger(eastWest) || northSouth < 1 || eastWest < 1) return null
-  if (northSouth * eastWest > FARMSTEAD_CAP) return null
+  const tiles = northSouth * eastWest
+  if (tiles < FARMSTEAD_MIN || tiles > FARMSTEAD_CAP) return null
   if (x < 0 || y < 0 || x >= size || y >= size) return null
   const rows = Math.min(northSouth, size - y)
   const columns = Math.min(eastWest, size - x)
@@ -396,6 +398,7 @@ export function commitSettlement(
     if (structure.removing) continue
     if (structure.kind === "farmstead") {
       let tiles = structure.tiles
+      if (structure.pending && tiles.length < FARMSTEAD_MIN) continue
       if (tiles.length > FARMSTEAD_CAP) {
         if (structure.pending) continue
         const planned = new Set(structure.fresh)

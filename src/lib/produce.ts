@@ -24,6 +24,7 @@ export const FARM_STORE_CAP: Partial<Record<Good, number>> = {
   coal: 100 * TON,
   wood: 2000 * TON,
   hide: 5 * TON,
+  wax: 5 * TON,
 }
 
 export const CROPS = ["grain", "fiber", "fruit", "vegetables", "livestock"] as const
@@ -42,6 +43,7 @@ export const GOODS = [
   "meat",
   "livestock",
   "hide",
+  "wax",
   "lime",
   "wood",
   "lumber",
@@ -50,13 +52,15 @@ export const GOODS = [
   "cured-fish",
   "cured-meat",
   "leather",
+  "spun-thread",
   "textiles",
   "clothing",
+  "shoes",
   "coal",
   "salt",
-  "steel",
-  "steel-parts",
-  "steel-tools",
+  "iron",
+  "iron-parts",
+  "iron-tools",
   "wagon-parts",
 ] as const
 export type Good = (typeof GOODS)[number]
@@ -66,7 +70,7 @@ export type ShopSpecialty = "sawmill" | "blacksmith" | "smokehouse" | "creamery"
 
 const CROP_LABEL: Record<Crop, string> = {
   grain: "Grain",
-  fiber: "Fiber",
+  fiber: "Raw Fiber",
   fruit: "Fruit",
   vegetables: "Vegetables",
   livestock: "Livestock",
@@ -74,7 +78,7 @@ const CROP_LABEL: Record<Crop, string> = {
 
 export const GOOD_LABEL: Record<Good, string> = {
   grain: "Grain",
-  fiber: "Fiber",
+  fiber: "Raw Fiber",
   fruit: "Fruit",
   "dried-fruit": "Dried fruit",
   vegetables: "Vegetables",
@@ -85,6 +89,7 @@ export const GOOD_LABEL: Record<Good, string> = {
   meat: "Meat",
   livestock: "Livestock",
   hide: "Hides",
+  wax: "Wax",
   lime: "Lime",
   wood: "Wood",
   lumber: "Lumber",
@@ -93,13 +98,15 @@ export const GOOD_LABEL: Record<Good, string> = {
   "cured-fish": "Cured fish",
   "cured-meat": "Cured meat",
   leather: "Leather",
+  "spun-thread": "Spun Thread",
   textiles: "Textiles",
   clothing: "Clothing",
+  shoes: "Shoes",
   coal: "Coal",
   salt: "Salt",
-  steel: "Steel",
-  "steel-parts": "Steel parts",
-  "steel-tools": "Steel tools",
+  iron: "Iron rods",
+  "iron-parts": "Iron parts",
+  "iron-tools": "Iron tools",
   "wagon-parts": "Wagon parts",
 }
 
@@ -116,7 +123,7 @@ const SHOP_LABEL: Record<ShopSpecialty, string> = {
 /** Recipe outputs and inputs. A good that is both is an output. These match the batches in trade.ts. */
 const WORK_OUTPUT: Record<ShopSpecialty, readonly Good[]> = {
   sawmill: ["lumber"],
-  blacksmith: ["steel-parts", "steel-tools"],
+  blacksmith: ["iron-parts", "iron-tools"],
   smokehouse: ["cured-fish", "cured-meat"],
   creamery: ["cheese"],
   brewer: ["beer"],
@@ -126,11 +133,11 @@ const WORK_OUTPUT: Record<ShopSpecialty, readonly Good[]> = {
 
 const WORK_INPUT: Record<ShopSpecialty, readonly Good[]> = {
   sawmill: ["wood"],
-  blacksmith: ["coal", "steel", "steel-parts", "lumber"],
+  blacksmith: ["coal", "wood", "iron", "iron-parts", "lumber"],
   smokehouse: ["fish", "meat", "wood", "salt", "barrels"],
-  creamery: ["dairy", "wood", "coal", "salt"],
-  brewer: ["grain", "wood", "coal"],
-  cooper: ["wood", "steel-parts"],
+  creamery: ["dairy", "wood", "salt"],
+  brewer: ["grain", "wood"],
+  cooper: ["wood", "iron-parts"],
   tanner: ["hide", "lime"],
 }
 
@@ -139,11 +146,11 @@ const SHOP_SHELF: Record<"baker" | "grocer" | "butcher" | "hardware" | "draper",
   baker: ["grain"],
   grocer: ["fruit", "vegetables", "spices", "salt"],
   butcher: ["meat", "fish", "dairy"],
-  hardware: ["steel-tools", "steel-parts", "barrels"],
-  draper: ["clothing", "leather", "textiles"],
+  hardware: ["iron-tools", "iron-parts", "barrels"],
+  draper: ["clothing", "leather", "shoes", "textiles"],
 }
 
-/** How many equal shares the prairie is split into, including the fallow share. */
+/** Grain plan, livestock plan, or no crops. Kept so a saved barn still has a layout. */
 type Layout = "quarters" | "thirds" | "none"
 
 export type FarmRecord = {
@@ -152,12 +159,20 @@ export type FarmRecord = {
   owner: number
   layout: Layout
   uses: Crop[]
-  /** Augusts since the fruit quarter was planted. −1 when the plan has no fruit. */
+  /** Unused. Older barns stored an orchard age here. */
   fruitAge: number
-  /** Prairie tiles counted at settlement, then again each February after clearing. */
+  /** Flat prairie tiles counted each February after clearing. */
   prairie: number
-  /** Average fertility of those prairie tiles. Absent until the first February. */
+  /** Flat prairie tiles in grain this year. */
+  grainTiles: number
+  /** Flat prairie tiles in fiber this year. Zero outside a fiber year. */
+  fiberTiles: number
+  /** Hill prairie, scrub, and one third of the flat prairie. */
+  pastureTiles: number
+  /** Average fertility of the flat prairie. Absent until the farm has flat prairie. */
   fertility?: number
+  /** Average fertility of the pasture tiles. Absent until the farm has pasture. */
+  pastureFertility?: number
   /** Hundredths of a ton sitting in the barn. */
   store: Record<Good, number>
   /** Dollars per ton the market paid for goods it is holding to resell. */
@@ -193,15 +208,17 @@ const JULY = 6
 const AUGUST = 7
 const OCTOBER = 9
 const NOVEMBER = 10
-/** Forest above this count can be cut. Woodland takes twice as many tiles. */
-const FOREST_CLEAR = 180
-const WOODLAND_CLEAR = FOREST_CLEAR * 2
+/** A forest tile can be cut while at least this many forest tiles remain. Woodland takes twice that. */
+const FOREST_KEEP = 100
+const WOODLAND_KEEP = FOREST_KEEP * 2
+/** Flat prairie at or above this runs the grain plan. */
+const GRAIN_FLAT = 50
+/** Pasture at or above this raises livestock when the flat prairie is under the grain plan. */
+const PASTURE_MIN = 40
+/** Share of grain tiles grown as vegetables, and of pasture tiles grown as fruit. */
+const GARDEN_SHARE = 0.05
 /** Hundredths. One farmstead's fish for the year. */
 const FISH_CAP = 1500
-
-const FIELD_CROPS: Crop[] = ["grain", "fiber", "fruit", "vegetables"]
-const GARDEN_CROPS: Crop[] = ["fiber", "fruit", "vegetables"]
-const PASTURES: Crop[] = ["livestock"]
 
 export function emptyFarms(): Farms {
   return { rows: [] }
@@ -218,13 +235,13 @@ const HOUSEHOLD_START: Partial<Record<Good, number>> = {
 
 /**
  * Hundredths. A trading post opens with one year of supplies: 3 t grain,
- * 0.01 t leather, and 0.01 t steel tools. Each tool and leather use is a 5% chance of 0.1 t,
+ * 0.01 t leather, and 0.01 t iron tools. Each tool and leather use is a 5% chance of 0.1 t,
  * and a year under a hundredth is rounded up to one. The post also opens with 3 t of livestock.
  */
 const BUSINESS_YEAR: Partial<Record<Good, number>> = {
   grain: 300,
   leather: 1,
-  "steel-tools": 1,
+  "iron-tools": 1,
   livestock: 300,
 }
 
@@ -237,16 +254,19 @@ export const SHELF_TARGET: Partial<Record<Good, number>> = {
   fish: 200,
   dairy: 400,
   clothing: 100,
+  shoes: 100,
   leather: 100,
-  "steel-tools": 100,
+  "iron-tools": 100,
   salt: 100,
-  "steel-parts": 100,
+  spices: 100,
+  "iron-parts": 100,
   textiles: 100,
+  barrels: 100,
 }
 
 /**
  * Dollars per ton the opening shelf is treated as having cost.
- * Foreign list price, with no trading fee. Fruit and vegetables have no list price.
+ * Foreign list price. Fruit and vegetables have no list price.
  * Meat, fish, and dairy use the same local caps as the town quote.
  */
 const SHELF_OPEN_COST: Partial<Record<Good, number>> = {
@@ -256,12 +276,15 @@ const SHELF_OPEN_COST: Partial<Record<Good, number>> = {
   meat: 200,
   fish: 100,
   dairy: 30,
-  clothing: 700,
-  leather: 900,
-  "steel-tools": 850,
+  clothing: 4400,
+  shoes: 1800,
+  leather: 1200,
+  "iron-tools": 500,
   salt: 90,
-  "steel-parts": 1500,
-  textiles: 550,
+  spices: 500,
+  "iron-parts": 700,
+  textiles: 3400,
+  barrels: 250,
 }
 
 function isHousehold(kind: Structure["kind"]): boolean {
@@ -278,34 +301,30 @@ function emptyStore(): Record<Good, number> {
   return store
 }
 
-/** Climate specialty weighs twice as much as each other legal crop. Livestock does not change the soil any less than the old pastures. */
-export function chooseUses(
-  prairieCount: number,
-  average: number,
-  preset: PresetId,
-  rng: () => number,
-): { layout: Layout; uses: Crop[] } {
-  if (prairieCount >= 150) {
-    return {
-      layout: "quarters",
-      uses: ["grain", pick(GARDEN_CROPS, preset, rng), pick(PASTURES, preset, rng)],
-    }
+/**
+ * February crop plan. Flat prairie of 50 or more is one third fallow and the rest grain.
+ * A fiber year moves another third into fiber and leaves the remainder in grain.
+ * Pasture is hill prairie, scrub, and that fallow third. Under 50 flat prairie, the farm
+ * raises livestock only when the pasture is at least 40 tiles.
+ */
+export function planFarm(flatPrairie: number, hillPrairie: number, scrub: number, fiberYear: boolean): {
+  layout: Layout
+  uses: Crop[]
+  grainTiles: number
+  fiberTiles: number
+  pastureTiles: number
+} {
+  const fallow = Math.floor(flatPrairie / 3)
+  const pastureTiles = hillPrairie + scrub + fallow
+  if (flatPrairie >= GRAIN_FLAT) {
+    const fiberTiles = fiberYear ? fallow : 0
+    const uses: Crop[] = ["grain"]
+    if (fiberTiles > 0) uses.push("fiber")
+    if (pastureTiles > 0) uses.push("livestock")
+    return { layout: "thirds", uses, grainTiles: flatPrairie - fallow - fiberTiles, fiberTiles, pastureTiles }
   }
-  if (prairieCount >= 50) {
-    if (average < 70) return { layout: "thirds", uses: [pick(PASTURES, preset, rng), pick(FIELD_CROPS, preset, rng)] }
-    return { layout: "thirds", uses: ["grain", pick(GARDEN_CROPS, preset, rng)] }
-  }
-  if (prairieCount > 0) return { layout: "thirds", uses: pickTwo(FIELD_CROPS, preset, rng) }
-  return { layout: "none", uses: [] }
-}
-
-function specialty(preset: PresetId): ReadonlySet<Crop> {
-  if (preset === "mediterranean") return new Set(["fruit"])
-  if (preset === "marine-west-coast") return new Set(["livestock"])
-  if (preset === "humid-continental") return new Set(["grain"])
-  if (preset === "tropical-savanna") return new Set(["fiber"])
-  if (preset === "humid-subtropical") return new Set(["grain", "fiber"])
-  return new Set()
+  if (pastureTiles >= PASTURE_MIN) return { layout: "thirds", uses: ["livestock"], grainTiles: 0, fiberTiles: 0, pastureTiles }
+  return { layout: "none", uses: [], grainTiles: 0, fiberTiles: 0, pastureTiles }
 }
 
 /** Added to the fertility reading for this product only. 50 fertility and +20 pay at 0.70, and the sum may pass 100. */
@@ -318,43 +337,14 @@ function climateBonus(preset: PresetId, good: Good): number {
   return 0
 }
 
-const GARDEN_WEIGHT: Partial<Record<Crop, number>> = { fiber: 40, fruit: 20, vegetables: 20 }
-
-function pick(options: readonly Crop[], preset: PresetId, rng: () => number, taken: readonly Crop[] = []): Crop {
-  const favored = specialty(preset)
-  const open = options.filter((crop) => !taken.includes(crop))
-  const garden = open.every((crop) => crop === "fiber" || crop === "fruit" || crop === "vegetables")
-  const weights = open.map((crop) => (garden ? (GARDEN_WEIGHT[crop] ?? 0) + (favored.has(crop) ? 20 : 0) : favored.has(crop) ? 2 : 1))
-  const total = weights.reduce((sum, weight) => sum + weight, 0)
-  let roll = rng() * total
-  for (let i = 0; i < open.length; i++) {
-    roll -= weights[i]
-    if (roll < 0) return open[i]
-  }
-  return open[open.length - 1]
-}
-
-function pickTwo(options: readonly Crop[], preset: PresetId, rng: () => number): Crop[] {
-  const first = pick(options, preset, rng)
-  return [first, pick(options, preset, rng, [first])]
-}
-
-function improvesSoil(layout: Layout, uses: readonly Crop[]): boolean {
-  if (layout === "quarters") return true
-  return layout === "thirds" && uses.some((crop) => crop === "livestock")
-}
-
 /**
- * Harvest this calendar month. Prairie count, fertility, and crop choice are taken in February, after clearing.
+ * Harvest this calendar month. The crop plan is taken in February, after clearing.
  * A farm settled later in the year has no crops until the next February.
- * Forest is cleared above 180 tiles and woodland above 360. Two cut-points are spent,
- * woodland first at one point and forest at two. One wetland tile is drained every year.
+ * Forest can be cut while 100 forest tiles remain, and woodland while 200 remain.
+ * Two cut-points are spent, woodland before forest, and flat ground before hills.
  * A farmstead's April fish haul stops at 15 tons. Salt is taken in that same month.
  */
 type Land = { feature: Uint8Array; fertility: Uint8Array; soilGain: Uint8Array; changed: boolean }
-
-/** Points one tile can gain from farming. Fertility itself still stops at 100. */
-const SOIL_GAIN_CAP = 10
 
 /** A trading post left empty by a move into a caravan house. Its barn is added to that house. */
 function carriedPantry(
@@ -393,7 +383,7 @@ export function workFarms(
   year: number,
   seed: string,
   idMap: Int32Array | null = null,
-  aridity = 99,
+  saltYield = 0,
   openingRanks: readonly ShopSpecialty[] = [],
   wealth: Int32Array | null = null,
   buildReserve: (structureId: number) => number = () => 0,
@@ -463,7 +453,7 @@ export function workFarms(
       continue
     }
     record.owner = owner
-    const harvest = monthWork(structure, record, terrain, land, preset, month, year, seed, writeLand, aridity)
+    const harvest = monthWork(structure, record, terrain, land, preset, month, year, seed, writeLand, saltYield)
     rows.push(harvest.record)
   }
   return { farms: { rows }, feature: land.feature, fertility: land.fertility, soilGain: land.soilGain, changedLand: land.changed }
@@ -486,6 +476,9 @@ function rollRecord(
     uses: [],
     fruitAge: -1,
     prairie: prairie.length,
+    grainTiles: 0,
+    fiberTiles: 0,
+    pastureTiles: 0,
     store: openingStore(structure.kind),
   }
 }
@@ -498,6 +491,9 @@ function stockRecord(structure: Structure, owner: number, _seed: string): FarmRe
     uses: [],
     fruitAge: -1,
     prairie: 0,
+    grainTiles: 0,
+    fiberTiles: 0,
+    pastureTiles: 0,
     store: openingStore(structure.kind),
     cost: structure.kind === "market" ? { ...SHELF_OPEN_COST } : undefined,
   }
@@ -541,14 +537,6 @@ function canFoundShop(specialty: ShopSpecialty, cash: number): boolean {
   return cash >= SHOP_PURSE[specialty]
 }
 
-/** Hundredths of a ton. Nested: under 0.5, under 1.0, then under 1.2. */
-function saltFromAridity(aridity: number): number {
-  if (aridity < 0.5) return 10
-  if (aridity < 1) return 5
-  if (aridity < 1.2) return 2
-  return 0
-}
-
 function openingStore(kind: Structure["kind"]): Record<Good, number> {
   const store = emptyStore()
   if (isHousehold(kind) && kind !== "workshop" && kind !== "shop") {
@@ -560,16 +548,16 @@ function openingStore(kind: Structure["kind"]): Record<Good, number> {
   if (kind === "caravan-house") {
     store.grain += 500
     store.leather += 1
-    store["steel-tools"] += 1
+    store["iron-tools"] += 1
     store["wagon-parts"] += 10
     store.barrels += 100
   }
   if (kind === "farmstead") {
     store.leather += 10
-    store.textiles += 10
-    store["steel-tools"] += 10
+    store["iron-parts"] += 10
+    store["iron-tools"] += 10
   }
-  if (kind === "sawpit") store["steel-tools"] += 10
+  if (kind === "sawpit") store["iron-tools"] += 10
   if (kind === "market") {
     for (const good of GOODS) {
       const target = SHELF_TARGET[good]
@@ -589,85 +577,62 @@ function monthWork(
   year: number,
   seed: string,
   writeLand: () => void,
-  aridity = 99,
+  saltYield = 0,
 ): { record: FarmRecord } {
   const next = record
   if (!Number.isFinite(next.prairie)) next.prairie = 0
+  if (!Number.isFinite(next.grainTiles)) next.grainTiles = 0
+  if (!Number.isFinite(next.fiberTiles)) next.fiberTiles = 0
+  if (!Number.isFinite(next.pastureTiles)) next.pastureTiles = 0
   next.uses = withLivestock(next.uses)
   const feature = () => land.feature
   const bucket = emptyStore()
 
-  if (month === 0 && improvesSoil(next.layout, next.uses)) {
-    writeLand()
-    for (const tile of tilesWhere(structure.tiles, feature(), Feature.Prairie)) {
-      if (land.soilGain[tile] >= SOIL_GAIN_CAP || land.fertility[tile] >= 100) continue
-      land.fertility[tile] += 1
-      land.soilGain[tile] += 1
-    }
-  }
-
   if (month === FEBRUARY) {
-    const woodland = structure.tiles.filter((tile) => feature()[tile] === Feature.Woodland)
-    const forest = structure.tiles.filter((tile) => feature()[tile] === Feature.Forest)
-    const cut = new Set<number>()
-    const openWood = woodland.length > WOODLAND_CLEAR ? woodland : []
-    const openForest = forest.length > FOREST_CLEAR ? forest : []
-    let points = 2
-    while (points >= 1 && openWood.length > 0) {
-      cut.add(openWood.shift() as number)
-      points -= 1
-    }
-    if (points >= 2 && openForest.length > 0) cut.add(openForest.shift() as number)
+    const cut = clearCover(structure.tiles, terrain, feature())
     for (const tile of structure.tiles) {
       if (cut.has(tile)) continue
       if (feature()[tile] === Feature.Woodland) bucket.wood += 10
       else if (feature()[tile] === Feature.Forest) bucket.wood += 20
     }
     for (const tile of cut) bucket.wood += feature()[tile] === Feature.Forest ? 500 : 200
-    const wetland = structure.tiles.filter((tile) => feature()[tile] === Feature.Wetland)
-    if (cut.size > 0 || wetland.length > 0) writeLand()
-    for (const tile of cut) land.feature[tile] = Feature.Prairie
-    if (wetland.length > 0) land.feature[wetland[0]] = Feature.Prairie
-    if (next.fruitAge === 34) {
-      bucket.wood += cropShare(next.prairie, next.uses.length) * 200
-      next.fruitAge = 0
+    if (cut.size > 0) {
+      writeLand()
+      for (const tile of cut) land.feature[tile] = Feature.Prairie
     }
-    const prairie = tilesWhere(structure.tiles, feature(), Feature.Prairie)
-    next.prairie = prairie.length
-    next.fertility = averageFertility(prairie, land.fertility)
-    if (next.uses.length === 0) {
-      const rng = mulberry32(hashSeed(`${seed}:crops:${structure.id}:${year}:${month}:${next.owner}`))
-      const chosen = chooseUses(next.prairie, next.fertility, preset, rng)
-      next.layout = chosen.layout
-      next.uses = chosen.uses
-      next.fruitAge = chosen.uses.includes("fruit") ? 0 : -1
-    }
+    const counted = countFields(structure.tiles, terrain, feature(), land.fertility)
+    const fiberYear = counted.flatPrairie >= GRAIN_FLAT && mulberry32(hashSeed(`${seed}:fiber:${structure.id}:${year}`))() < 0.1
+    const plan = planFarm(counted.flatPrairie, counted.hillPrairie, counted.scrub, fiberYear)
+    next.prairie = counted.flatPrairie
+    next.fertility = counted.grainFertility
+    next.pastureFertility = counted.pastureFertility
+    next.grainTiles = plan.grainTiles
+    next.fiberTiles = plan.fiberTiles
+    next.pastureTiles = plan.pastureTiles
+    next.layout = plan.layout
+    next.uses = plan.uses
+    next.fruitAge = -1
   }
 
-  const average = next.fertility
-  const count = average === undefined ? 0 : cropShare(next.prairie, next.uses.length)
-  if (average !== undefined && count > 0) {
-    for (let slot = 0; slot < next.uses.length; slot++) {
-      const crop = next.uses[slot]
-      if (crop === "grain" && month === OCTOBER) pile(bucket, "grain", count, 5, average, preset)
-      if (crop === "fiber" && month === OCTOBER) {
-        pile(bucket, "fiber", count, 2, average, preset)
-        pile(bucket, "grain", count, 1, average, preset)
-      }
-      if (crop === "vegetables" && month === JULY) pile(bucket, "vegetables", count, 20, average, preset)
-      if (crop === "fruit" && month === AUGUST && next.fruitAge >= 3 && next.fruitAge <= 33) {
-        pile(bucket, "fruit", count, 20, average, preset)
-      }
-    }
+  const grainTiles = next.grainTiles
+  const fiberTiles = next.fiberTiles
+  const pastureTiles = next.pastureTiles
+  if (next.fertility !== undefined && grainTiles > 0 && month === OCTOBER) pile(bucket, "grain", grainTiles, 3, next.fertility, preset)
+  if (next.fertility !== undefined && fiberTiles > 0 && month === OCTOBER) {
+    pile(bucket, "fiber", fiberTiles, 1, next.fertility, preset)
+    pile(bucket, "wax", fiberTiles, 0.5, next.fertility, preset)
   }
-  if (average !== undefined) tendHerd(next, bucket, count, average, preset, month)
+  if (next.fertility !== undefined && grainTiles > 0 && month === JULY) pile(bucket, "vegetables", grainTiles * GARDEN_SHARE, 20, next.fertility, preset)
+  if (next.pastureFertility !== undefined && next.uses.includes("livestock") && pastureTiles > 0 && month === AUGUST) {
+    pile(bucket, "fruit", pastureTiles * GARDEN_SHARE, 20, next.pastureFertility, preset)
+  }
+  if (next.pastureFertility !== undefined) tendHerd(next, bucket, pastureTiles, next.pastureFertility, preset, month)
 
   if (month === AUGUST) {
-    for (const tile of structure.tiles) if (feature()[tile] === Feature.Woodland) bucket.fruit += 0.5
-    if (next.uses.includes("fruit") && next.fruitAge >= 0 && next.fruitAge < 34) next.fruitAge += 1
+    for (const tile of structure.tiles) if (feature()[tile] === Feature.Woodland) bucket.fruit += 0.1
   }
   if (month === JULY) {
-    for (const tile of structure.tiles) if (feature()[tile] === Feature.Forest) bucket.vegetables += 0.5
+    for (const tile of structure.tiles) if (feature()[tile] === Feature.Forest) bucket.vegetables += 0.1
   }
   if (month === NOVEMBER) {
     for (const tile of structure.tiles) {
@@ -692,7 +657,7 @@ function monthWork(
       } else if (terrain[tile] === Terrain.Fresh) bucket.fish += 5
     }
     if (bucket.fish > FISH_CAP) bucket.fish = FISH_CAP
-    if (sea) next.store.salt += saltFromAridity(aridity)
+    if (sea) next.store.salt += saltYield
   }
 
   const rng = mulberry32(hashSeed(`${seed}:harvest:${structure.id}:${year}:${month}`))
@@ -729,21 +694,26 @@ function withLivestock(uses: readonly string[]): Crop[] {
   return kept
 }
 
-/** May milks the herd already on hand. November adds births and slaughters only what does not fit. */
+/** May milks the herd already on hand and shears 0.01 t of raw fiber per ton. November adds births and slaughters anything above 1 t per 40 pasture tiles. */
 function tendHerd(record: FarmRecord, bucket: Record<Good, number>, tiles: number, average: number, preset: PresetId, month: number) {
   if (!record.uses.includes("livestock")) return
-  const areas = Math.round(tiles / 40)
+  const areas = Math.floor(tiles / 40)
   const factor = (good: Good) => (average + climateBonus(preset, good)) / 100
-  if (month === MAY) bucket.dairy += (record.store.livestock ?? 0) * 5 * factor("dairy")
-  if (month !== NOVEMBER || tiles <= 0) return
+  if (month === MAY) {
+    const herd = record.store.livestock ?? 0
+    bucket.dairy += herd * 5 * factor("dairy")
+    bucket.fiber += herd * 0.01
+  }
+  if (month !== NOVEMBER) return
   const born = areas * 0.5 * factor("livestock") * TON
-  const cap = (1 + areas) * TON
-  const room = Math.max(0, cap - (record.store.livestock ?? 0))
-  const kept = Math.min(born, room)
-  record.store.livestock = (record.store.livestock ?? 0) + kept
-  const slaughtered = born - kept
-  bucket.meat += slaughtered * 0.8
+  const cap = areas * TON
+  const next = (record.store.livestock ?? 0) + born
+  const kept = Math.min(next, cap)
+  record.store.livestock = kept
+  const slaughtered = next - kept
+  bucket.meat += slaughtered * 0.5
   bucket.hide += slaughtered * 0.1
+  bucket.wax += slaughtered * 0.05
 }
 
 function pile(bucket: Record<Good, number>, good: Good, count: number, perTile: number, average: number, preset: PresetId) {
@@ -764,17 +734,80 @@ function tilesWhere(tiles: readonly number[], feature: Uint8Array, kind: Feature
   return found
 }
 
-function averageFertility(tiles: readonly number[], fertility: Uint8Array): number {
-  if (tiles.length === 0) return 0
+function sumFertility(tiles: readonly number[], fertility: Uint8Array): number {
   let sum = 0
   for (const tile of tiles) sum += fertility[tile]
-  return sum / tiles.length
+  return sum
 }
 
-/** Each crop's tile count. The leftover share stays fallow. */
-function cropShare(prairie: number, uses: number): number {
-  if (prairie <= 0 || uses <= 0) return 0
-  return Math.floor(prairie / (uses + 1))
+/**
+ * Flat woods are cut before hill woods. Woodland spends its point before forest.
+ * A cover can be cut while the farm still has its keep: 200 woodland or 100 forest.
+ */
+function clearCover(tiles: readonly number[], terrain: Uint8Array, feature: Uint8Array): Set<number> {
+  const flatWood: number[] = []
+  const hillWood: number[] = []
+  const flatForest: number[] = []
+  const hillForest: number[] = []
+  let woodland = 0
+  let forest = 0
+  for (const tile of tiles) {
+    const cover = feature[tile]
+    const ground = terrain[tile]
+    if (cover === Feature.Woodland) {
+      woodland += 1
+      if (ground === Terrain.Flat) flatWood.push(tile)
+      else if (ground === Terrain.Hill) hillWood.push(tile)
+    } else if (cover === Feature.Forest) {
+      forest += 1
+      if (ground === Terrain.Flat) flatForest.push(tile)
+      else if (ground === Terrain.Hill) hillForest.push(tile)
+    }
+  }
+  const cut = new Set<number>()
+  let points = 2
+  const take = (list: number[], cost: number, kind: "woodland" | "forest") => {
+    while (points >= cost && list.length > 0) {
+      const have = kind === "woodland" ? woodland : forest
+      if (have < (kind === "woodland" ? WOODLAND_KEEP : FOREST_KEEP)) return
+      cut.add(list.shift() as number)
+      points -= cost
+      if (kind === "woodland") woodland -= 1
+      else forest -= 1
+    }
+  }
+  take(flatWood, 1, "woodland")
+  take(hillWood, 1, "woodland")
+  take(flatForest, 2, "forest")
+  take(hillForest, 2, "forest")
+  return cut
+}
+
+function countFields(tiles: readonly number[], terrain: Uint8Array, feature: Uint8Array, fertility: Uint8Array): {
+  flatPrairie: number
+  hillPrairie: number
+  scrub: number
+  grainFertility?: number
+  pastureFertility?: number
+} {
+  const flat: number[] = []
+  const hill: number[] = []
+  const scrub: number[] = []
+  for (const tile of tiles) {
+    const cover = feature[tile]
+    const ground = terrain[tile]
+    if (cover === Feature.Scrub) scrub.push(tile)
+    if (cover !== Feature.Prairie) continue
+    if (ground === Terrain.Flat) flat.push(tile)
+    else if (ground === Terrain.Hill) hill.push(tile)
+  }
+  const fallow = Math.floor(flat.length / 3)
+  const pastureCount = hill.length + scrub.length + fallow
+  const grainFertility = flat.length > 0 ? sumFertility(flat, fertility) / flat.length : undefined
+  const pastureFertility = pastureCount > 0
+    ? (sumFertility(hill, fertility) + sumFertility(scrub, fertility) + (grainFertility ?? 0) * fallow) / pastureCount
+    : undefined
+  return { flatPrairie: flat.length, hillPrairie: hill.length, scrub: scrub.length, grainFertility, pastureFertility }
 }
 
 export function productionLines(
@@ -800,13 +833,14 @@ export function productionLines(
     if (posted.length > 0) lines.push({ label: "Ask", value: posted.join(", ") })
   }
   if (structure.kind === "farmstead") {
-    lines.push({ label: "Prairie tiles", value: `${record.prairie ?? 0}` })
-    lines.push({
-      label: "Avg. fertility",
-      value: record.fertility === undefined ? "—" : record.fertility.toLocaleString("en-US", { maximumFractionDigits: 1 }),
-    })
-    lines.push({ label: "Crops", value: record.uses.length > 0 ? [...record.uses.map((crop) => CROP_LABEL[crop]), "Fallow"].join(", ") : "No prairie crops" })
-    if (record.fruitAge >= 0) lines.push({ label: "Orchard", value: record.fruitAge === 34 ? "Year 34, wood in February" : `Year ${record.fruitAge}` })
+    const fertilityText = (value: number | undefined) => (value === undefined ? "—" : value.toLocaleString("en-US", { maximumFractionDigits: 1 }))
+    lines.push({ label: "Flat prairie", value: `${record.prairie ?? 0}` })
+    lines.push({ label: "Grain tiles", value: `${record.grainTiles ?? 0}` })
+    lines.push({ label: "Grain fertility", value: fertilityText(record.fertility) })
+    lines.push({ label: "Pasture tiles", value: `${record.pastureTiles ?? 0}` })
+    lines.push({ label: "Pasture fertility", value: fertilityText(record.pastureFertility) })
+    lines.push({ label: "Raw fiber year", value: (record.fiberTiles ?? 0) > 0 ? "Yes" : "No" })
+    lines.push({ label: "Crops", value: cropLine(record) })
   }
   const made = madeHere(structure, record, terrain, feature)
   const consumed = usedHere(structure, record)
@@ -816,7 +850,7 @@ export function productionLines(
     const group = sold.has(good) ? "Goods" : made.has(good) ? "Outputs" : consumed.has(good) ? "Inputs" : "Supplies"
     lines.push({ label: GOOD_LABEL[good], value: formatTons(record.store[good]), group })
   }
-  if (people) lines.push({ label: "Yearly need", value: yearlyNeed(people, record.owner) })
+  if (people) lines.push({ label: "Yearly need", value: yearlyNeed(people, record.owner, structure.kind === "farmstead") })
   return lines
 }
 
@@ -826,23 +860,28 @@ function madeHere(structure: Structure, record: FarmRecord, terrain: Uint8Array,
   const craft = structure.kind === "sawpit" ? "sawmill" : record.specialty
   if (craft) for (const good of WORK_OUTPUT[craft]) made.add(good)
   if (structure.kind !== "farmstead") return made
+  made.add("spun-thread")
   if (record.uses.includes("grain") || record.uses.includes("fiber")) made.add("grain")
-  if (record.uses.includes("fiber")) made.add("fiber")
-  if (record.uses.includes("vegetables")) {
+  if (record.uses.includes("fiber") || (record.fiberTiles ?? 0) > 0) {
+    made.add("fiber")
+    made.add("wax")
+  }
+  if ((record.grainTiles ?? 0) > 0) {
     made.add("vegetables")
     made.add("spices")
   }
-  if (record.uses.includes("fruit")) {
+  if (record.uses.includes("livestock") && (record.pastureTiles ?? 0) > 0) {
     made.add("fruit")
     made.add("dried-fruit")
   }
   if (record.uses.includes("livestock")) {
     made.add("livestock")
     made.add("dairy")
+    made.add("fiber")
     made.add("meat")
     made.add("hide")
+    made.add("wax")
   }
-  let woods = false
   for (const tile of structure.tiles) {
     const ground = terrain[tile]
     if (ground === Terrain.Sea) {
@@ -851,14 +890,12 @@ function madeHere(structure: Structure, record: FarmRecord, terrain: Uint8Array,
     } else if (ground === Terrain.Fresh) made.add("fish")
     const cover = feature[tile]
     if (cover === Feature.Woodland) {
-      woods = true
       made.add("wood")
       made.add("fruit")
       made.add("dried-fruit")
       made.add("meat")
       made.add("hide")
     } else if (cover === Feature.Forest) {
-      woods = true
       made.add("wood")
       made.add("vegetables")
       made.add("meat")
@@ -868,7 +905,6 @@ function madeHere(structure: Structure, record: FarmRecord, terrain: Uint8Array,
       made.add("fiber")
     }
   }
-  if (woods) made.add("coal")
   return made
 }
 
@@ -929,10 +965,23 @@ export function familyPortions(people: People, owner: number): { scale: number; 
   return { scale, adults, children }
 }
 
-function yearlyNeed(people: People, owner: number): string {
+function cropLine(record: FarmRecord): string {
+  if (!record.uses.includes("grain") && !record.uses.includes("livestock")) return "None"
+  const names: string[] = []
+  if (record.uses.includes("grain")) names.push("Grain")
+  if (record.uses.includes("fiber")) names.push("Raw Fiber")
+  if (record.uses.includes("grain")) names.push("Fallow")
+  if (record.uses.includes("livestock")) names.push("Livestock")
+  return names.join(", ")
+}
+
+function yearlyNeed(people: People, owner: number, farmstead: boolean): string {
   const family = familyPortions(people, owner)
   if (family.scale <= 0) return "—"
-  return `${formatNeed(family.scale * 0.1)} meat or fish, or ${formatNeed(family.scale * 0.4)} dairy · ${formatNeed(family.scale * 0.3)} fruit or vegetables · ${formatNeed(family.scale * 0.1)} grain`
+  const protein = `${formatNeed(family.scale * 0.1)} meat or fish, or ${formatNeed(family.scale * 0.4)} dairy`
+  const grain = `${formatNeed(family.scale * 0.2)} grain`
+  if (farmstead) return `${protein} · ${grain}`
+  return `${protein} · ${formatNeed(family.scale * 0.2)} fruit or vegetables · ${grain}`
 }
 
 function portion(age: number): number {

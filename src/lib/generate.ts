@@ -1,4 +1,4 @@
-import { MAX_LATITUDE, climateFactor, deriveClimate, lakeMinDepth } from "@/lib/climate"
+import { MAX_LATITUDE, climateFactor, deriveClimate, lakeMinDepth, seaSaltYield } from "@/lib/climate"
 import { clamp, createNoise, hashSeed, mulberry32, smoothstep, type Noise } from "@/lib/noise"
 import {
   Bedrock,
@@ -1252,12 +1252,11 @@ function forestReach(annualPrecip: number, span: number): number {
 
 /** One sedimentary stretch is 6.4 km. A small map crosses about one, not a repeating trio. */
 const BAND_PERIOD = 640
-/** Shield schist belts stay on the shorter period. */
-const SCHIST_PERIOD = 220
 const DOMINANT_SHARE = 0.66
 const SECOND_SHARE = 0.16
 const SEDIMENT = [Bedrock.Shale, Bedrock.Sandstone, Bedrock.Limestone]
 const SHIELD = 0
+const FOLDED = 1
 const VOLCANIC = 2
 
 type GeologyPlan = {
@@ -1266,12 +1265,21 @@ type GeologyPlan = {
   sa: number
   /** Which sediment leads the first stretch. Later stretches rotate. */
   lead: number
-  schistEnd: number
   graniteCut: number
   basaltCut: number
-  pocketCut: number
   veinCa: number
   veinSa: number
+  /** Share of the short side used as a shield-basin radius. */
+  basinRadiusFrac: number
+  basinRock: [number, number]
+  beltCount: number
+  beltShift: [number, number]
+  beltHalf: [number, number]
+  intrusionCount: number
+  intrusionRadius: number
+  intrusionRim: number
+  /** Older rock revealed in each basalt window. Granite is the uncommon case. */
+  windowRock: [number, number]
 }
 
 function geologyPlan(seed: number): GeologyPlan {
@@ -1279,18 +1287,33 @@ function geologyPlan(seed: number): GeologyPlan {
   const setting = Math.floor(rng() * 3)
   const angle = rng() * Math.PI * 2
   const vein = rng() * Math.PI * 2
+  const lead = Math.floor(rng() * 3)
+  // This draw used to size the repeating schist stripes. Keeping it holds the granite and basalt cuts still.
+  rng()
   return {
     setting,
     ca: Math.cos(angle),
     sa: Math.sin(angle),
-    lead: Math.floor(rng() * 3),
-    schistEnd: 0.22 + rng() * 0.12,
+    lead,
     graniteCut: 0.72 + rng() * 0.05,
     basaltCut: 0.46 + rng() * 0.08,
-    pocketCut: 0.8,
     veinCa: Math.cos(vein),
     veinSa: Math.sin(vein),
+    basinRadiusFrac: 0.32 + rng() * 0.1,
+    basinRock: [SEDIMENT[Math.floor(rng() * 3)], SEDIMENT[Math.floor(rng() * 3)]],
+    beltCount: 1 + Math.floor(rng() * 2),
+    beltShift: [rng() * 2 - 1, rng() * 2 - 1],
+    beltHalf: [18 + rng() * 16, 18 + rng() * 16],
+    intrusionCount: rng() < 0.6 ? 1 : 2,
+    intrusionRadius: 70 + rng() * 50,
+    intrusionRim: 22 + rng() * 14,
+    windowRock: [olderRock(rng()), olderRock(rng())],
   }
+}
+
+function olderRock(roll: number): number {
+  if (roll < 0.2) return Bedrock.Granite
+  return SEDIMENT[Math.min(2, Math.floor(((roll - 0.2) / 0.8) * 3))]
 }
 
 function mod3(value: number): number {
@@ -1314,13 +1337,6 @@ function sedimentRock(x: number, y: number, plan: GeologyPlan): number {
   if (frac < DOMINANT_SHARE) return SEDIMENT[dominant]
   if (frac < DOMINANT_SHARE + SECOND_SHARE) return SEDIMENT[second]
   return SEDIMENT[third]
-}
-
-function schistFrac(x: number, y: number, plan: GeologyPlan): number {
-  const warp = (valueNoise(x, y, 96) - 0.5) * 64
-  const across = x * plan.ca + y * plan.sa + warp
-  const scaled = across / SCHIST_PERIOD
-  return scaled - Math.floor(scaled)
 }
 
 /** Cells from the nearest shale-sandstone contact, or a miss when this cell is not on that contact. */
@@ -1363,41 +1379,275 @@ function groundForm(landform: Uint8Array, index: number): number {
 
 /**
  * A seed is a shield, a folded basin, or a basalt sheet.
- * Shield ground is granite, with schist belts and a little sediment on the flats.
- * Folded ground is a shale, sandstone, and limestone stack. Hills outside a granite
- * province are schist. Mountain crests outside that province are quartzite, and a
- * crest inside it stays granite. Basalt caps the volcanic sheet and stops at granite
- * and at those crests.
+ * Shield ground is granite on the hills and the flats. One or two warped schist
+ * belts cross it. Flat ground can hold a basin of one sediment, and a large map
+ * can hold two, each with its own rock. Folded ground is a shale,
+ * sandstone, and limestone stack. Granite intrudes a hill cluster, schist rims
+ * that intrusion, and quartzite takes the crests outside it. A basalt sheet is
+ * basalt on the flats, the hills, and the crests. One window, or two on a large
+ * map, opens onto a single older rock in the low ground.
  */
 function placeBedrock(width: number, height: number, seed: number, landform: Uint8Array): Uint8Array {
   const plan = geologyPlan(seed)
+  if (plan.setting === SHIELD) return placeShield(width, height, plan, landform)
+  if (plan.setting === FOLDED) return placeFolded(width, height, plan, landform)
+  return placeVolcanic(width, height, plan, landform)
+}
+
+function shieldBelts(width: number, height: number, plan: GeologyPlan) {
+  const center = width * 0.5 * plan.ca + height * 0.5 * plan.sa
+  const span = Math.min(width, height)
+  const belts = [{ offset: center + plan.beltShift[0] * span * 0.08, half: plan.beltHalf[0] }]
+  if (plan.beltCount > 1) {
+    const sign = plan.beltShift[1] >= 0 ? 1 : -1
+    belts.push({ offset: center + sign * span * 0.36, half: plan.beltHalf[1] })
+  }
+  return belts
+}
+
+type ShieldBasin = { x: number; y: number; radius: number; rock: number }
+
+function pickBasinCenter(
+  flat: Uint8Array,
+  depth: Float32Array,
+  width: number,
+  height: number,
+  avoidX: number,
+  avoidY: number,
+  sep: number,
+): number {
+  let best = -1
+  let bestScore = -1
+  const sep2 = sep * sep
+  const span = Math.min(width, height)
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x
+      if (!flat[i]) continue
+      if (sep > 0) {
+        const dx = x - avoidX
+        const dy = y - avoidY
+        if (dx * dx + dy * dy < sep2) continue
+      }
+      const open = Math.min(depth[i], span * 0.45)
+      const score = open + valueNoise(x + 40, y + 15, Math.max(48, span * 0.35)) * span * 0.12
+      if (score > bestScore) {
+        bestScore = score
+        best = i
+      }
+    }
+  }
+  return best
+}
+
+function shieldBasins(width: number, height: number, plan: GeologyPlan, landform: Uint8Array): ShieldBasin[] {
+  const n = width * height
+  const flat = new Uint8Array(n)
+  const upland = new Uint8Array(n)
+  let flatCells = 0
+  for (let i = 0; i < n; i++) {
+    const form = landform[i]
+    if (form === Terrain.Flat) {
+      flat[i] = 1
+      flatCells++
+    } else if (form === Terrain.Hill || form === Terrain.Mountain) upland[i] = 1
+  }
+  if (!flatCells) return []
+  const depth = edt(upland, width, height)
+  const span = Math.min(width, height)
+  const radius = Math.max(64, Math.round(span * plan.basinRadiusFrac * (span >= 1024 ? 0.72 : 1)))
+  const first = pickBasinCenter(flat, depth, width, height, 0, 0, 0)
+  if (first < 0) return []
+  const basins: ShieldBasin[] = [
+    { x: first % width, y: (first / width) | 0, radius, rock: plan.basinRock[0] },
+  ]
+  if (span >= 1024) {
+    let rock = plan.basinRock[1]
+    if (rock === plan.basinRock[0]) rock = SEDIMENT[(SEDIMENT.indexOf(rock) + 1) % 3]
+    const second = pickBasinCenter(flat, depth, width, height, basins[0].x, basins[0].y, radius * 2.6)
+    if (second >= 0) basins.push({ x: second % width, y: (second / width) | 0, radius, rock })
+  }
+  return basins
+}
+
+function basinAt(x: number, y: number, basins: ShieldBasin[]): number {
+  let rock = 0
+  let best = Infinity
+  for (const basin of basins) {
+    const dx = x - basin.x
+    const dy = y - basin.y
+    const dist = Math.sqrt(dx * dx + dy * dy)
+    const reach = basin.radius * (0.85 + 0.3 * valueNoise(x + basin.x, y + basin.y, basin.radius * 0.45))
+    const norm = dist / reach
+    if (norm <= 1 && norm < best) {
+      best = norm
+      rock = basin.rock
+    }
+  }
+  return rock
+}
+
+function placeShield(width: number, height: number, plan: GeologyPlan, landform: Uint8Array): Uint8Array {
   const bedrock = new Uint8Array(width * height)
+  const belts = shieldBelts(width, height, plan)
+  const basins = shieldBasins(width, height, plan, landform)
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       const i = y * width + x
       const form = groundForm(landform, i)
-      bedrock[i] = bedrockAt(x, y, form, plan)
+      const across = x * plan.ca + y * plan.sa
+      const warps = [
+        (valueNoise(x, y, 180) - 0.5) * 160 + (valueNoise(x + 25, y + 60, 70) - 0.5) * 48,
+        (valueNoise(x + 190, y + 40, 150) - 0.5) * 180 + (valueNoise(x + 80, y + 210, 64) - 0.5) * 56,
+      ]
+      let rock = Bedrock.Granite
+      for (let belt = 0; belt < belts.length; belt++) {
+        if (Math.abs(across + warps[belt] - belts[belt].offset) <= belts[belt].half) rock = Bedrock.Schist
+      }
+      if (form === Terrain.Flat) {
+        const cover = basinAt(x, y, basins)
+        if (cover) rock = cover
+      }
+      bedrock[i] = rock
     }
   }
   return bedrock
 }
 
-function bedrockAt(x: number, y: number, form: number, plan: GeologyPlan): number {
-  if (plan.setting === SHIELD) {
-    let rock = schistFrac(x, y, plan) < plan.schistEnd ? Bedrock.Schist : Bedrock.Granite
-    if (form === Terrain.Flat && valueNoise(x + 20, y + 700, 240) > plan.pocketCut) rock = sedimentRock(x, y, plan)
-    return rock
+function pickIntrusion(
+  upland: Uint8Array,
+  depth: Float32Array,
+  width: number,
+  height: number,
+  avoid: number,
+  sep: number,
+): number {
+  let best = -1
+  let bestScore = -1
+  const ax = avoid >= 0 ? avoid % width : 0
+  const ay = avoid >= 0 ? (avoid / width) | 0 : 0
+  const sep2 = sep * sep
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x
+      if (!upland[i]) continue
+      if (avoid >= 0) {
+        const dx = x - ax
+        const dy = y - ay
+        if (dx * dx + dy * dy < sep2) continue
+      }
+      const score = depth[i] + valueNoise(x + 12, y + 90, 80) * 28
+      if (score > bestScore) {
+        bestScore = score
+        best = i
+      }
+    }
   }
-  const inGranite = valueNoise(x + 400, y + 80, 150) > plan.graniteCut
-  let rock = Bedrock.Shale
-  if (inGranite) rock = Bedrock.Granite
-  else if (form === Terrain.Mountain) rock = Bedrock.Quartzite
-  else if (form === Terrain.Hill) rock = Bedrock.Schist
-  else rock = sedimentRock(x, y, plan)
-  if (plan.setting === VOLCANIC && rock !== Bedrock.Granite && form !== Terrain.Mountain) {
-    if (valueNoise(x + 90, y + 500, 340) > plan.basaltCut) rock = Bedrock.Basalt
+  return best
+}
+
+function placeFolded(width: number, height: number, plan: GeologyPlan, landform: Uint8Array): Uint8Array {
+  const n = width * height
+  const upland = new Uint8Array(n)
+  for (let i = 0; i < n; i++) {
+    const form = landform[i]
+    if (form === Terrain.Hill || form === Terrain.Mountain) upland[i] = 1
   }
-  return rock
+  const low = new Uint8Array(n)
+  for (let i = 0; i < n; i++) if (!upland[i]) low[i] = 1
+  const depth = edt(low, width, height)
+  const first = pickIntrusion(upland, depth, width, height, -1, 0)
+  let second = -1
+  if (plan.intrusionCount > 1 && first >= 0) {
+    second = pickIntrusion(upland, depth, width, height, first, Math.max(140, plan.intrusionRadius * 2))
+  }
+  const granite = new Uint8Array(n)
+  const radius2 = plan.intrusionRadius * plan.intrusionRadius
+  const cx = first >= 0 ? first % width : 0
+  const cy = first >= 0 ? (first / width) | 0 : 0
+  const sx = second >= 0 ? second % width : 0
+  const sy = second >= 0 ? (second / width) | 0 : 0
+  if (first >= 0) {
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const i = y * width + x
+        if (!upland[i]) continue
+        const dx = x - cx
+        const dy = y - cy
+        if (dx * dx + dy * dy <= radius2) {
+          granite[i] = 1
+          continue
+        }
+        if (second < 0) continue
+        const ex = x - sx
+        const ey = y - sy
+        if (ex * ex + ey * ey <= radius2) granite[i] = 1
+      }
+    }
+  }
+  const fromGranite = edt(granite, width, height)
+  const bedrock = new Uint8Array(n)
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x
+      const form = groundForm(landform, i)
+      let rock = sedimentRock(x, y, plan)
+      if (granite[i]) rock = Bedrock.Granite
+      else if (form === Terrain.Mountain) rock = Bedrock.Quartzite
+      else if (fromGranite[i] <= plan.intrusionRim) rock = Bedrock.Schist
+      bedrock[i] = rock
+    }
+  }
+  return bedrock
+}
+
+function placeVolcanic(width: number, height: number, plan: GeologyPlan, landform: Uint8Array): Uint8Array {
+  const bedrock = new Uint8Array(width * height)
+  const windows = volcanicWindows(width, height, plan, landform)
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x
+      let rock = Bedrock.Basalt
+      if (groundForm(landform, i) === Terrain.Flat) {
+        const opened = basinAt(x, y, windows)
+        if (opened) rock = opened
+      }
+      bedrock[i] = rock
+    }
+  }
+  return bedrock
+}
+
+const WINDOW_ROCKS = [Bedrock.Shale, Bedrock.Sandstone, Bedrock.Limestone, Bedrock.Granite]
+
+function volcanicWindows(width: number, height: number, plan: GeologyPlan, landform: Uint8Array): ShieldBasin[] {
+  const n = width * height
+  const flat = new Uint8Array(n)
+  const upland = new Uint8Array(n)
+  let flatCells = 0
+  for (let i = 0; i < n; i++) {
+    const form = landform[i]
+    if (form === Terrain.Flat) {
+      flat[i] = 1
+      flatCells++
+    } else if (form === Terrain.Hill || form === Terrain.Mountain) upland[i] = 1
+  }
+  if (!flatCells) return []
+  const depth = edt(upland, width, height)
+  const span = Math.min(width, height)
+  const radius = Math.max(64, Math.round(span * plan.basinRadiusFrac * 0.85 * (span >= 1024 ? 0.72 : 1)))
+  const first = pickBasinCenter(flat, depth, width, height, 0, 0, 0)
+  if (first < 0) return []
+  const windows: ShieldBasin[] = [
+    { x: first % width, y: (first / width) | 0, radius, rock: plan.windowRock[0] },
+  ]
+  if (span >= 1024) {
+    let rock = plan.windowRock[1]
+    if (rock === plan.windowRock[0]) rock = WINDOW_ROCKS[(WINDOW_ROCKS.indexOf(rock) + 1) % WINDOW_ROCKS.length]
+    const second = pickBasinCenter(flat, depth, width, height, windows[0].x, windows[0].y, radius * 2.6)
+    if (second >= 0) windows.push({ x: second % width, y: (second / width) | 0, radius, rock })
+  }
+  return windows
 }
 
 function rockFertility(rock: number, form: number, nearWater: boolean): number {
@@ -1441,9 +1691,12 @@ function veinHit(across: number, along: number, period: number, halfCells: numbe
  * Habits replace the old weighted blobs. Common blankets are written first and a
  * rarer habit keeps a shared cell. Limestone is the bedrock, so it is not a deposit.
  * Oil is a field in sandstone or limestone wherever the map also has shale, richer
- * nearer that shale. Iron and bauxite spread onto flat ground. Bauxite needs a
- * semi-humid climate or wetter. Copper is a body on the granite edge. A gold stretch
- * may carry a parallel vein. Rare earths are a thin vein or a rare body in granite.
+ * nearer that shale. On basalt, one noise field splits the ores: iron grows where
+ * it reads 0.78 to 0.85, bauxite where it reads 0.88 or more, and the ground
+ * between them stays bare. Bauxite needs a semi-humid climate or wetter. Copper
+ * is a body on the granite edge. About half the gold stripes are drawn, and a
+ * stretch that is drawn is mostly gaps. A kept stretch may carry a parallel vein. Rare earths are a thin vein in granite, or a body
+ * deeper than that copper edge. The body keeps its size, and most peaks stay barren.
  */
 function placeDeposits(
   width: number,
@@ -1479,12 +1732,11 @@ function placeDeposits(
       const form = groundForm(landform, i)
       let ore = 0
       let grade = 0
-      if (rock === Bedrock.Basalt && form !== Terrain.Mountain) {
-        const field = valueNoise(x + 11, y + 19, 220)
-        if (field > 0.8) {
-          ore = Resource.Iron
-          grade = 50 + 40 * ((field - 0.8) / 0.2)
-        }
+      const basaltOre = rock === Bedrock.Basalt && form !== Terrain.Mountain
+      const split = basaltOre ? valueNoise(x + 11, y + 19, 280) : 0
+      if (basaltOre && split >= 0.78 && split <= 0.85) {
+        ore = Resource.Iron
+        grade = 50 + 40 * ((split - 0.78) / 0.07)
       } else if (rock === Bedrock.Schist && form !== Terrain.Mountain) {
         const field = valueNoise(x + 17, y + 23, 150)
         if (field > 0.88) {
@@ -1492,12 +1744,9 @@ function placeDeposits(
           grade = 46 + 36 * ((field - 0.88) / 0.12)
         }
       }
-      if (laterite && rock === Bedrock.Basalt && form !== Terrain.Mountain) {
-        const field = valueNoise(x + 31, y + 47, 210)
-        if (field > 0.88) {
-          ore = Resource.Bauxite
-          grade = 48 + 40 * ((field - 0.88) / 0.12)
-        }
+      if (laterite && basaltOre && split >= 0.88) {
+        ore = Resource.Bauxite
+        grade = 48 + 40 * ((split - 0.88) / 0.12)
       }
       if (rock === Bedrock.Shale && form === Terrain.Flat) {
         const field = valueNoise(x + 8, y + 40, 220)
@@ -1540,7 +1789,8 @@ function placeDeposits(
         const along = -x * plan.veinSa + y * plan.veinCa
         const veinWarp = (valueNoise(x + 3, y + 8, 42) - 0.5) * 36
         const segment = Math.floor(along / 180)
-        const kept = hash01(segment, 21) > 0.45
+        const stripe = Math.round(across / 320)
+        const kept = hash01(stripe ^ seed, 63) > 0.5 && hash01(segment, 21) > 0.7
         if (kept && veinOpen(across + veinWarp, 320, 1.5)) {
           ore = Resource.Gold
           grade = 88
@@ -1554,9 +1804,11 @@ function placeDeposits(
           grade = 92
         }
       }
-      if (rock === Bedrock.Granite && form !== Terrain.Mountain) {
+      if (rock === Bedrock.Granite && form !== Terrain.Mountain && insideDist[i] > 40) {
         const field = valueNoise(x + 70, y + 15, 200)
-        if (field > 0.9) {
+        const peakX = Math.round((x + 70) / 200)
+        const peakY = Math.round((y + 15) / 200)
+        if (field > 0.9 && hash01(peakX ^ seed, peakY) > 0.67) {
           ore = Resource.RareEarth
           grade = 94
         }
@@ -1919,6 +2171,7 @@ export function generateDetailed(
     coast: request.coast,
     latitude,
     months,
+    saltYield: seaSaltYield(latitude, months),
     indices,
     terrain,
     bedrock,

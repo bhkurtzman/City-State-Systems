@@ -8,7 +8,7 @@ const YEARLY_HOURS = 1200
 
 const BUILD: readonly { good: Good; hundredths: number }[] = [
   { good: "lumber", hundredths: 2000 },
-  { good: "steel-parts", hundredths: 30 },
+  { good: "iron-parts", hundredths: 30 },
 ]
 
 export type WorkshopNeed = { good: Good; hundredths: number }

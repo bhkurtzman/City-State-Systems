@@ -14,15 +14,15 @@ const WOODLAND_YIELD = 200
 const FOREST_YIELD = 500
 const WETLAND_WOOD = 100
 const SUPPLY_LOT = 10
-/** A staffed office keeps these on hand for buildings under construction. Steel parts refill like a market shelf: at half or below, the gap is bought in whole tons. */
+/** A staffed office keeps these on hand for buildings under construction. Iron parts refill like a market shelf: at half or below, the gap is bought in whole tons. */
 const OFFICE_PANTRY: readonly { good: Good; hundredths: number }[] = [
   { good: "lumber", hundredths: 5000 },
-  { good: "steel-parts", hundredths: 100 },
+  { good: "iron-parts", hundredths: 100 },
 ]
 
-/** Hundredths still wanted for the pantry. Steel parts wait until the pile is at half, then round the gap up to a ton. */
+/** Hundredths still wanted for the pantry. Iron parts wait until the pile is at half, then round the gap up to a ton. */
 function pantryGap(good: Good, target: number, held: number): number {
-  if (good === "steel-parts") {
+  if (good === "iron-parts") {
     if (held * 2 > target) return 0
     const gap = target - held
     if (gap <= 0) return 0
@@ -32,7 +32,7 @@ function pantryGap(good: Good, target: number, held: number): number {
 }
 
 const BRIDGE_HOURS = 300
-/** 5 t of lumber and 0.1 t of steel parts, in hundredths. */
+/** 5 t of lumber and 0.1 t of iron parts, in hundredths. */
 const BRIDGE_LUMBER = 500
 const BRIDGE_PARTS = 10
 
@@ -45,7 +45,7 @@ export type RoadTile = {
   woodYield: number
   /** Hundredths of wood taken from the pantry when the tile is finished. */
   woodNeed: number
-  /** Hundredths of lumber and steel parts taken from the pantry when a bridge tile is finished. */
+  /** Hundredths of lumber and iron parts taken from the pantry when a bridge tile is finished. */
   lumberNeed: number
   partsNeed: number
   /** Woodland and forest become prairie. Scrub and wetland stay. A bridge leaves the water. */
@@ -237,7 +237,7 @@ export function projectLines(
     { label: "Wood from clearing", value: yieldWood > 0 ? formatTons(yieldWood) : "None" },
   ]
   if (lumberNeed > 0) lines.push({ label: "Lumber needed", value: formatTons(lumberNeed) })
-  if (partsNeed > 0) lines.push({ label: "Steel parts needed", value: formatTons(partsNeed) })
+  if (partsNeed > 0) lines.push({ label: "Iron parts needed", value: formatTons(partsNeed) })
   const dollars = Math.round((woodPrice * buy) / 100) + Math.round((bill.lumberPrice * lumberBuy) / 100) + Math.round((bill.partsPrice * partsBuy) / 100)
   lines.push(
     { label: "Resource cost", value: money(dollars) },
@@ -248,7 +248,7 @@ export function projectLines(
   return lines
 }
 
-/** What a staffed office still needs to reach its lumber and steel parts. */
+/** What a staffed office still needs to reach its lumber and iron parts. */
 export function pantryOrders(farms: Farms, structures: readonly Structure[], staffed: ReadonlySet<number>): StateNeed[] {
   const orders: StateNeed[] = []
   for (const structure of structures) {
@@ -270,7 +270,7 @@ export function supplyOrders(book: RoadBook, farms: Farms, structures: readonly 
     const row = farms.rows.find((item) => item.structureId === structure.id)
     if (!row) continue
     if (month === 10) {
-      for (const good of ["steel-tools", "leather"] as const) {
+      for (const good of ["iron-tools", "leather"] as const) {
         const held = row.store[good] ?? 0
         if (held < SUPPLY_LOT) orders.push({ structureId: structure.id, good, hundredths: SUPPLY_LOT - held })
       }
@@ -285,11 +285,11 @@ export function supplyOrders(book: RoadBook, farms: Farms, structures: readonly 
     const unfinished = (pick: (tile: RoadTile) => number) =>
       tiles.reduce((sum, tile) => sum + (tile.spent >= tile.hours ? 0 : pick(tile)), 0)
     const lumberTarget = OFFICE_PANTRY.find((item) => item.good === "lumber")?.hundredths ?? 0
-    const partsTarget = OFFICE_PANTRY.find((item) => item.good === "steel-parts")?.hundredths ?? 0
+    const partsTarget = OFFICE_PANTRY.find((item) => item.good === "iron-parts")?.hundredths ?? 0
     const lumberShort = unfinished((tile) => tile.lumberNeed) - Math.max(row.store.lumber ?? 0, lumberTarget)
-    const partsShort = unfinished((tile) => tile.partsNeed) - Math.max(row.store["steel-parts"] ?? 0, partsTarget)
+    const partsShort = unfinished((tile) => tile.partsNeed) - Math.max(row.store["iron-parts"] ?? 0, partsTarget)
     if (lumberShort > 0) orders.push({ structureId: structure.id, good: "lumber", hundredths: lumberShort })
-    if (partsShort > 0) orders.push({ structureId: structure.id, good: "steel-parts", hundredths: partsShort })
+    if (partsShort > 0) orders.push({ structureId: structure.id, good: "iron-parts", hundredths: partsShort })
   }
   orders.push(...pantryOrders(farms, structures, staffed))
   return orders
@@ -352,7 +352,7 @@ export function runRoads(
         if (!tile || tile.spent >= tile.hours) continue
         if (tile.woodNeed > (row?.store.wood ?? 0)) continue
         if (tile.lumberNeed > (row?.store.lumber ?? 0)) continue
-        if (tile.partsNeed > (row?.store["steel-parts"] ?? 0)) continue
+        if (tile.partsNeed > (row?.store["iron-parts"] ?? 0)) continue
         const step = Math.min(budget, tile.hours - tile.spent)
         tile.spent += step
         budget -= step
@@ -362,7 +362,7 @@ export function runRoads(
         if (row) {
           row.store.wood = (row.store.wood ?? 0) + tile.woodYield - tile.woodNeed
           if (tile.lumberNeed > 0) row.store.lumber = (row.store.lumber ?? 0) - tile.lumberNeed
-          if (tile.partsNeed > 0) row.store["steel-parts"] = (row.store["steel-parts"] ?? 0) - tile.partsNeed
+          if (tile.partsNeed > 0) row.store["iron-parts"] = (row.store["iron-parts"] ?? 0) - tile.partsNeed
         }
         if (tile.clear) {
           write()
@@ -391,8 +391,8 @@ export function runRoads(
       const row = rows.find((item) => item.structureId === office.structureId)
       if (!row) continue
       const rng = mulberry32(hashSeed(`${seed}:office-supplies:${office.structureId}:${year}`))
-      if (rng() < Math.min(1, pairs * 0.1) && (row.store["steel-tools"] ?? 0) >= SUPPLY_LOT) {
-        row.store["steel-tools"] = (row.store["steel-tools"] ?? 0) - SUPPLY_LOT
+      if (rng() < Math.min(1, pairs * 0.1) && (row.store["iron-tools"] ?? 0) >= SUPPLY_LOT) {
+        row.store["iron-tools"] = (row.store["iron-tools"] ?? 0) - SUPPLY_LOT
       }
       if (rng() < Math.min(1, pairs * 0.05) && (row.store.leather ?? 0) >= SUPPLY_LOT) {
         row.store.leather = (row.store.leather ?? 0) - SUPPLY_LOT

@@ -135,7 +135,7 @@ export type KinBooks = {
   holdings: Holdings
   /** One household's full yearly cost, in whole dollars. */
   adultCost: number
-  /** Food, clothing, and leather for one extra person, at three quarters of the adult rate. */
+  /** Food, clothing, and shoes for one extra person, at three quarters of the adult rate. */
   memberCost: number
   /** Dollars the treasury pays to take a plot back. */
   salePrice: (structureId: number) => number

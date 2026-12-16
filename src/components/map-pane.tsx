@@ -2,7 +2,7 @@
 
 import { useEffect, useImperativeHandle, useRef, useState, type PointerEvent as ReactPointerEvent, type Ref } from "react"
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { CARAVAN_STYLE, caravanPreview, FARMSTEAD_CAP, farmRect, GRAMMAR_STYLE, grammarPreview, HOME_STYLE, isPlaced, isWater, OFFICE_STYLE, officePreview, PLOP_STYLE, raisedGround, SCHOOL_STYLE, SHACK_STYLE, shackPreview, shopPreview, type BuildTool, type Structure } from "@/lib/buildings"
+import { CARAVAN_STYLE, caravanPreview, FARMSTEAD_CAP, FARMSTEAD_MIN, farmRect, GRAMMAR_STYLE, grammarPreview, HOME_STYLE, isPlaced, isWater, OFFICE_STYLE, officePreview, PLOP_STYLE, raisedGround, SCHOOL_STYLE, SHACK_STYLE, shackPreview, shopPreview, type BuildTool, type Structure } from "@/lib/buildings"
 import { paintLayer } from "@/lib/colors"
 import { bridgeTileOpen, cardinalLine } from "@/lib/roads"
 import { Terrain, type LayerId, type World } from "@/lib/types"
@@ -473,7 +473,7 @@ function strokeFarm(
       context.lineTo(sx + z, sy + z)
     }
   }
-  const over = structure.tiles.length > FARMSTEAD_CAP
+  const over = structure.tiles.length > FARMSTEAD_CAP || (structure.pending && structure.tiles.length < FARMSTEAD_MIN)
   context.strokeStyle = structure.removing ? "rgba(176, 64, 48, 0.95)" : over ? "rgba(232, 196, 64, 0.95)" : "rgba(236, 255, 242, 0.95)"
   context.stroke()
   context.strokeStyle = structure.removing ? "rgba(176, 64, 48, 0.55)" : over ? "rgba(212, 168, 32, 0.85)" : "rgba(86, 168, 104, 0.7)"
@@ -493,7 +493,8 @@ function drawGhost(
 ) {
   if (!hover) return
   if (tool === "farmstead" && farm.mode === "rect") {
-    if (farm.north < 1 || farm.east < 1 || farm.north * farm.east > FARMSTEAD_CAP) return
+    const stamped = farm.north * farm.east
+    if (farm.north < 1 || farm.east < 1 || stamped < FARMSTEAD_MIN || stamped > FARMSTEAD_CAP) return
     const columns = Math.min(farm.east, world.size - hover.x)
     const rows = Math.min(farm.north, world.size - hover.y)
     if (columns < 1 || rows < 1) return

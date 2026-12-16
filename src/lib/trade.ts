@@ -1,8 +1,7 @@
-import { DEFAULT_WAGES } from "@/lib/construction"
-import { monthlyCapital, type Holding, type Holdings } from "@/lib/land"
+import type { Holding, Holdings } from "@/lib/land"
 import { hashSeed, mulberry32 } from "@/lib/noise"
-import { copyIncomeLog, grantBirthdaySeeds, householdHomes, householdRanks, noteOperatingIncome, sectorIncomes, type People, type SocialClass } from "@/lib/people"
-import { familyPortions, FARM_STORE_CAP, GOOD_LABEL, GOODS, SHELF_TARGET, type FarmRecord, type Farms, type Good, type ShopSpecialty } from "@/lib/produce"
+import { copyIncomeLog, grantBirthdaySeeds, householdHomes, householdRanks, noteOperatingIncome, sectorIncomes, Sex, type People, type SocialClass } from "@/lib/people"
+import { familyPortions, GOOD_LABEL, GOODS, SHELF_TARGET, type FarmRecord, type Farms, type Good, type ShopSpecialty } from "@/lib/produce"
 import type { PropertyLine } from "@/lib/land"
 import { isWater, type Structure } from "@/lib/buildings"
 import { emptyRoads, pantryOrders, type RoadBook } from "@/lib/roads"
@@ -28,6 +27,7 @@ const SEASON_MONTH: Partial<Record<Good, number>> = {
   grain: 9,
   fiber: 9,
   meat: 10,
+  livestock: 10,
 }
 const PRICE_CEILING = 100_000
 /** Years of expected use a household or business holds back, and tries to buy up to. */
@@ -40,12 +40,12 @@ const RETAIL_MIN = 10
 const WHOLESALE_MIN = TON
 /**
  * Expected tons a farm uses per year for each 1,000 dry tiles.
- * Steel is a 10% chance of 0.1 ton. Leather and textiles are a 5% chance.
+ * Iron tools are a 10% chance of 0.1 ton. Leather and iron parts are a 5% chance.
  */
-const FARM_STEEL_PER_THOUSAND = 0.1 * 0.1
+const FARM_IRON_PER_THOUSAND = 0.1 * 0.1
 const FARM_LEATHER_PER_THOUSAND = 0.05 * 0.1
-const FARM_TEXTILE_PER_THOUSAND = 0.05 * 0.1
-/** An adult's base chance of wearing out clothing. Leather is half of this. A child adds half the clothing chance and no leather. The household adds those chances and rolls once; the total stops at 100%, so a hit uses 0.1 t. These are half the comfort roll, and the comfort price multiplies them back. */
+const FARM_PARTS_PER_THOUSAND = 0.05 * 0.1
+/** An adult's base chance of wearing out clothing. Shoes are half of this. A child adds half the clothing chance and no shoes. The household adds those chances and rolls once; the total stops at 100%, so a hit uses 0.1 t. These are half the comfort roll, and the comfort price multiplies them back. */
 const CLOTH_CHANCE: Record<SocialClass, number> = {
   poor: 0.01,
   working: 0.02,
@@ -65,9 +65,10 @@ const SPICE_CHANCE: Partial<Record<SocialClass, number>> = {
 const DEMAND_ELASTICITY: Partial<Record<Good, number>> = {
   clothing: 2,
   leather: 1.5,
+  shoes: 1.5,
   spices: 2,
   beer: 1.5,
-  "steel-tools": 1.5,
+  "iron-tools": 1.5,
 }
 
 function demandElasticity(good: Good): number {
@@ -80,20 +81,20 @@ function elasticRoll(base: number, elasticity: number): { base: number; comfort:
   return { base: plain, comfort: Math.min(1, plain * elasticity) }
 }
 
-/** Chances added across one household, each capped at 1. A hit then uses 0.1 t. */
-function wearChances(ages: readonly number[], clothing: number): { cloth: number; leather: number } {
+/** Chances added across one household, each capped at 1. A hit then uses 0.1 t. Shoes are half the clothing chance for ages 13 and up. */
+function wearChances(ages: readonly number[], clothing: number): { cloth: number; shoes: number } {
   let cloth = 0
-  let leather = 0
+  let shoes = 0
   for (const age of ages) {
     if (age >= 13) {
       cloth += clothing
-      leather += clothing / 2
+      shoes += clothing / 2
     } else cloth += clothing / 2
   }
-  return { cloth: Math.min(1, cloth), leather: Math.min(1, leather) }
+  return { cloth: Math.min(1, cloth), shoes: Math.min(1, shoes) }
 }
 
-/** Hundredths of clothing and of leather kept in the pantry. Upper and wealthy hold more. */
+/** Hundredths of clothing and of shoes kept in the pantry. Upper and wealthy hold more. */
 function closetFloor(rank: SocialClass): number {
   if (rank === "wealthy") return 30
   if (rank === "upper") return 20
@@ -105,9 +106,9 @@ function yearOfWood(lows: readonly number[]): number {
   return lows.reduce((sum, value) => sum + (value < 4 ? 4 : 2), 0)
 }
 
-type Closet = { clothing: number; leather: number; spices: number }
+type Closet = { clothing: number; shoes: number; spices: number }
 
-/** Personal clothing and leather withheld from sale. Operating reserves stay in `stockTargets`. */
+/** Personal clothing and shoes withheld from sale. Operating reserves stay in `stockTargets`. */
 let personalHold = new Map<number, Closet>()
 let censusHead: Int32Array | null = null
 
@@ -118,7 +119,7 @@ function installCloset(people: People, headOf: Int32Array, rank: Map<number, Soc
     if (people.alive[id] === 0 || homeHead(headOf, id) !== id) continue
     const floor = closetFloor(rank.get(id) ?? "poor")
     const spices = SPICE_CHANCE[rank.get(id) ?? "poor"] ? 10 : 0
-    personalHold.set(id, { clothing: floor, leather: floor, spices })
+    personalHold.set(id, { clothing: floor, shoes: floor, spices })
   }
 }
 
@@ -129,7 +130,7 @@ function clearCloset() {
 
 function heldBack(targets: Map<number, Record<Good, number>>, owner: number, good: Good): number {
   const reserve = targets.get(owner)?.[good] ?? 0
-  if (good !== "clothing" && good !== "leather" && good !== "spices") return reserve
+  if (good !== "clothing" && good !== "shoes" && good !== "spices") return reserve
   const head = censusHead ? homeHead(censusHead, owner) : owner
   const pile = personalHold.get(head)
   if (!pile) return reserve
@@ -182,7 +183,7 @@ let haul = emptyHaul()
 /** Which post or caravan house imported the wholesale pile. Empty outside tradeMonth. */
 let stockPost: Partial<Record<Good, number>> = {}
 
-type ImportSlot = { structureId: number; owner: number; fee: number }
+type ImportSlot = { structureId: number; owner: number }
 type FreshImport = { structureId: number; owner: number; price: number; room: number; fee: number }
 
 /** Traders who can bring a ton in this month, and the hundredths they have left. Empty outside tradeMonth. */
@@ -302,7 +303,6 @@ function buyerReaches(buyer: number, seller: number): boolean {
 type UseContext = {
   farms: Farms
   prices: Record<Good, number>
-  fee: number
   stock: Record<Good, number>
   stockOwner: Partial<Record<Good, number>>
   stockAsk: Partial<Record<Good, number>>
@@ -316,13 +316,15 @@ type UseContext = {
   /** Class of each household head. Clothing and leather follow it. */
   rank?: Map<number, SocialClass>
   /** One walk of the population. Prices reuse it instead of scanning again. */
-  census?: { portionSum: number; clothYear: number; leatherYear: number; spiceYear: number; beerYear: number; saltYear: number; protein: Partial<Record<Good, number>> }
+  census?: { portionSum: number; clothYear: number; shoeYear: number; spiceYear: number; beerYear: number; saltYear: number; protein: Partial<Record<Good, number>> }
   /** Workshops still under construction. They do not draw inputs or set a price. */
   closedShops?: ReadonlySet<number>
   /** Hundredths a construction site or office still wants. A site drawing the office pantry is not town demand. */
   buildNeeds?: readonly { good: Good; hundredths: number; structureId?: number }[]
   /** Teamsters on each caravan house that is shipping. A house left out counts as none. */
   caravanStaff?: ReadonlyMap<number, number>
+  /** Tons shipped both ways. Each one adds 0.3 t of grain to this month's use. */
+  haulTons?: number
 }
 const PRICE_FLOOR = 1
 
@@ -368,7 +370,7 @@ type Quote = { price: number; export: boolean; import?: boolean }
 /** What buyers in Western Europe pay per ton. Other regions use this list until they have their own. */
 export const WEST_EUROPE: Record<Good, Quote | null> = {
   grain: { price: 180, export: true },
-  fiber: { price: 350, export: true },
+  fiber: { price: 900, export: true },
   fruit: null,
   "dried-fruit": { price: 225, export: true, import: false },
   vegetables: null,
@@ -377,28 +379,28 @@ export const WEST_EUROPE: Record<Good, Quote | null> = {
   cheese: { price: 350, export: true, import: false },
   beer: { price: 100, export: false, import: false },
   meat: null,
-  livestock: { price: 300, export: false, import: false },
-  hide: null,
+  livestock: { price: 300, export: true },
+  hide: { price: 400, export: true },
+  wax: null,
   lime: { price: 40, export: false },
   wood: { price: 15, export: true },
   lumber: { price: 40, export: true },
-  barrels: { price: 400, export: true },
+  barrels: { price: 250, export: true },
   fish: null,
-  "cured-fish": { price: 300, export: true },
-  "cured-meat": { price: 600, export: true },
-  leather: { price: 900, export: true },
-  textiles: { price: 550, export: false },
-  clothing: { price: 700, export: false },
-  coal: { price: 90, export: true },
+  "cured-fish": { price: 200, export: true },
+  "cured-meat": { price: 400, export: true },
+  leather: { price: 1200, export: true },
+  "spun-thread": { price: 1800, export: true },
+  textiles: { price: 3400, export: true },
+  clothing: { price: 4400, export: true },
+  shoes: { price: 1800, export: true },
+  coal: { price: 30, export: true },
   salt: { price: 90, export: true },
-  steel: { price: 1200, export: true },
-  "steel-parts": { price: 1500, export: true },
-  "steel-tools": { price: 850, export: true },
+  iron: { price: 360, export: true },
+  "iron-parts": { price: 700, export: true },
+  "iron-tools": { price: 500, export: true },
   "wagon-parts": { price: 300, export: false },
 }
-
-/** Post fee for the current trade month. Set at the start of tradeMonth. */
-let standardPostFee = 1
 
 export type Shipment = {
   postId: number
@@ -413,7 +415,7 @@ export type TownTrade = {
   stock: Record<Good, number>
   /** Who is paid when the pool is bought from, per good. */
   stockOwner: Partial<Record<Good, number>>
-  /** Dollars per ton a buyer pays for imported stock. The foreign price plus the importing post's fee. */
+  /** Dollars per ton a buyer pays for imported stock, the town price. */
   stockAsk: Partial<Record<Good, number>>
   /** The post or caravan house that imported each wholesale pile. */
   stockPost?: Partial<Record<Good, number>>
@@ -422,16 +424,6 @@ export type TownTrade = {
   proteinYear?: number
   /** Household head to this year's protein order. The first good is the one they keep. */
   proteinPick?: Partial<Record<number, Good[]>>
-  /** Town prices the yearly fee is built from. Replaced each January. */
-  feePrices?: Record<Good, number>
-  /** Urban tile rate locked with the fee. */
-  feeTile?: number
-  /** Yearly crew wage locked with the fee. */
-  feeWage?: number
-  /** Sum of town prices since the fee was last set. */
-  priceSum?: Partial<Record<Good, number>>
-  /** Months included in that sum. */
-  priceMonths?: number
   /** Twelve months of scored shelf refills and empty-shelf bids, oldest first. */
   retail?: Partial<Record<Good, { restock: number; reject: number }[]>>
   /** Tons used last month. A new shop reads this when it chooses a specialty. */
@@ -461,104 +453,13 @@ export function emptyTown(): TownTrade {
     prices[good] = WEST_EUROPE[good]?.price ?? PRICE_FLOOR
     stock[good] = 0
   }
-  return { prices, stock, stockOwner: {}, stockAsk: {}, stockPost: {}, shipments: [], feePrices: { ...prices }, feeTile: 0, feeWage: DEFAULT_WAGES.e1, priceSum: {}, priceMonths: 0 }
+  return { prices, stock, stockOwner: {}, stockAsk: {}, stockPost: {}, shipments: [] }
 }
 
-const POST_MARKUP = 1.1
-const CARAVAN_MARKUP = 1.2
-const POST_LAND = 4
-const CARAVAN_LAND = 6
-
-/** A post's year: 3 t of grain, a 5% chance of 0.1 t of leather and of tools, and a 15% chance of 1 t of livestock. A market ask is used when the shelf has the good. The yearly fee passes town prices ahead of the foreign list. */
-export function operatingSupplies(prices: Record<Good, number>, asking: Partial<Record<Good, number>> = {}, scale = 1, townFirst = false): number {
-  const quote = (good: Good) => asking[good] ?? (townFirst ? prices[good] : undefined) ?? WEST_EUROPE[good]?.price ?? prices[good] ?? PRICE_FLOOR
-  const year = quote("grain") * 3 + quote("leather") * 0.005 + quote("steel-tools") * 0.005 + quote("livestock") * 0.15
-  return year * scale
-}
-
-/** A caravan house's year: 5 t of grain plus 1 t for each teamster, a 10% chance of 0.1 t of leather and of tools, 0.1 t of wagon parts, a 5% chance of 1 t of barrels, and a 15% chance of 1 t of livestock. */
-export function caravanSupplies(prices: Record<Good, number>, staff = 0, asking: Partial<Record<Good, number>> = {}, townFirst = false): number {
-  const quote = (good: Good) => asking[good] ?? (townFirst ? prices[good] : undefined) ?? WEST_EUROPE[good]?.price ?? prices[good] ?? PRICE_FLOOR
-  return quote("grain") * (5 + Math.max(0, staff)) + quote("leather") * 0.01 + quote("steel-tools") * 0.01 + quote("wagon-parts") * 0.1 + quote("barrels") * 0.05 + quote("livestock") * 0.15
-}
-
-const POST_BASE = 25
-const CARAVAN_BASE = 15
-const POST_OPENING_FEE = 65
-const POST_OPENING_YEARS = 5
-const FEE_CEILING = 200
-/** Twelve months counted at two thirds, so a wagon that is not always full still covers the bill. */
-const FEE_TONS = 8
-
-/** Per ton. The yearly bill times the markup, spread over two thirds of a year of one-way capacity, plus a base, then capped. */
-function pricedFee(yearly: number, capacity: number, markup: number, base: number): number {
-  const tons = Math.max(1, capacity) * FEE_TONS
-  const raw = Math.round((Math.max(0, yearly) * markup) / tons) + base
-  return Math.min(FEE_CEILING, Math.max(base, raw))
-}
-
-/** Dollars per ton. $65 for the first five years after founding. After that, allowance, supplies, and four tiles, plus 10%, over eight tons, plus $25, and capped at $200. */
-export function postFee(allowance: number, supplies: number, urbanTile: number, year = Number.POSITIVE_INFINITY, foundedYear = 0): number {
-  if (year < foundedYear + POST_OPENING_YEARS) return POST_OPENING_FEE
-  return pricedFee(allowance + supplies + urbanTile * POST_LAND, 1, POST_MARKUP, POST_BASE)
-}
-
-/** Dollars per ton. The caravan's own supplies, wages, and six tiles, plus 20%, over two thirds of a year of one-way tons, plus $15, and capped at $200. */
-export function caravanFee(staff: number, eachWay: number, yearlyWage: number, allowance: number, supplies: number, urbanTile: number): number {
-  const wages = Math.max(0, staff) * Math.max(0, yearlyWage)
-  return pricedFee(allowance + supplies + wages + urbanTile * CARAVAN_LAND, eachWay, CARAVAN_MARKUP, CARAVAN_BASE)
-}
-
-export type TradingBill = { allowance: number; supplies: number; tile: number; wage: number }
-
-/** The prices, tile rate, and wage the current yearly fee uses. */
-export function tradingBill(town: TownTrade, lows: readonly number[], urbanTile: number, wage: number): TradingBill {
-  const prices = town.feePrices ?? town.prices
-  const tile = town.feeTile ?? urbanTile
-  const lockedWage = town.feeWage ?? wage
-  return {
-    allowance: familyAllowance(prices, lows, tile),
-    supplies: operatingSupplies(prices, {}, 1, true),
-    tile,
-    wage: lockedWage,
-  }
-}
-
-function averagedFeePrices(town: TownTrade): Record<Good, number> {
-  const months = town.priceMonths ?? 0
-  const sum = town.priceSum
-  const prices = {} as Record<Good, number>
-  for (const good of GOODS) {
-    if (months > 0 && sum?.[good] != null) prices[good] = (sum[good] as number) / months
-    else prices[good] = town.feePrices?.[good] ?? town.prices[good] ?? WEST_EUROPE[good]?.price ?? PRICE_FLOOR
-  }
-  return prices
-}
-
-/** Each January, lock the fee to the average town price since the last lock. The foreign list fills a good that has no town price. */
-export function rollTradingFee(town: TownTrade, month: number, urbanTile: number, wage: number): TownTrade {
-  if (town.feePrices && month !== 0) return town
-  return { ...town, feePrices: averagedFeePrices(town), feeTile: urbanTile, feeWage: wage, priceSum: {}, priceMonths: 0 }
-}
-
-/** Add this month's town prices to the average used next January. */
-export function rememberFeePrices(town: TownTrade): TownTrade {
-  const sum: Partial<Record<Good, number>> = { ...(town.priceSum ?? {}) }
-  for (const good of GOODS) sum[good] = (sum[good] ?? 0) + (town.prices[good] ?? WEST_EUROPE[good]?.price ?? PRICE_FLOOR)
-  return { ...town, priceSum: sum, priceMonths: (town.priceMonths ?? 0) + 1 }
-}
-
-export type ShipHouse = { structureId: number; out: number; in: number; fee: number; staff: number }
-
-/** Fees for caravan houses shipping this month. Empty outside tradeMonth. */
-let houseFees = new Map<number, number>()
-
-function feeFor(row: Holding): number {
-  return houseFees.get(row.structureId) ?? standardPostFee
-}
+export type ShipHouse = { structureId: number; out: number; in: number; staff: number }
 
 function openInbound(posts: readonly Holding[], shipping: ReadonlyMap<number, ShipHouse>, exported: Set<Good>, shipments: Shipment[]) {
-  importSlots = posts.map((post) => ({ structureId: post.structureId, owner: post.owner, fee: feeFor(post) }))
+  importSlots = posts.map((post) => ({ structureId: post.structureId, owner: post.owner }))
   inboundRoom = new Map(posts.map((post) => [post.structureId, (shipping.get(post.structureId)?.in ?? 1) * TON]))
   exportedGoods = exported
   monthShipments = shipments
@@ -575,6 +476,7 @@ function closeInbound() {
   exportedGoods = new Set()
   monthShipments = []
   monthImportBids = new Map()
+  haulBooks = null
 }
 
 function noteImportBid(good: Good, tons: number) {
@@ -594,12 +496,12 @@ function traderOpen(buyer: number, structureId: number): boolean {
   return true
 }
 
-/** Town rate on an import, and the spread the trader keeps. Null when the town price does not clear the foreign price by $20. */
+/** Town rate on an import, and the spread the trader keeps. Null when the town price does not clear the foreign price by this month's haul cost. */
 function importAsk(good: Good, prices: Record<Good, number>): { price: number; fee: number } | null {
   const foreign = WEST_EUROPE[good]
   if (!foreign || foreign.import === false) return null
   const price = prices[good] ?? 0
-  if (price < foreign.price + MIN_SPREAD) return null
+  if (price < foreign.price + haulSpread(prices)) return null
   return { price, fee: price - foreign.price }
 }
 
@@ -642,6 +544,7 @@ function payImport(wealth: Int32Array, buyer: number, offer: FreshImport, good: 
   const tons = Math.max(1, Math.round(qty / TON))
   const billed = buyer === offer.owner ? offer.price - offer.fee : offer.price
   for (let n = 0; n < tons; n++) monthShipments.push({ postId: offer.structureId, good, way: "import", dollars: billed })
+  chargeHaul(offer.owner, offer.structureId, tons)
   return spent
 }
 
@@ -660,8 +563,100 @@ type Draw = {
 
 /** A workshop runs and sells at this multiple of the Wholesale Bought input cost. */
 const WORKSHOP_MARGIN = 1.2
-/** An export needs at least this gap. An import costs the foreign price plus this amount. */
-const MIN_SPREAD = 20
+/** Dollars paid abroad on every ton shipped either way. */
+const HAUL_TOLL = 100
+/** Grain burned on every ton shipped either way. */
+const HAUL_GRAIN = 0.3
+const HAUL_GRAIN_HUNDREDTHS = 30
+/** A post buys another ton of fuel grain once its bin falls under 0.3 t. A caravan house waits until under 1 t. */
+const POST_FUEL_GRAIN = 30
+const CARAVAN_FUEL_GRAIN = 100
+
+function fuelGrain(structureId: number): number {
+  const kind = routes.kindOf.get(structureId)
+  if (kind === "caravan-house") return CARAVAN_FUEL_GRAIN
+  if (kind === "trading-post") return POST_FUEL_GRAIN
+  return 0
+}
+
+/** This month's minimum gap. $100 plus 0.3 t of grain at the posted grain price. */
+function haulSpread(prices: Partial<Record<Good, number>> | undefined): number {
+  const grain = prices?.grain ?? WEST_EUROPE.grain?.price ?? PRICE_FLOOR
+  return HAUL_TOLL + Math.round(HAUL_GRAIN * grain)
+}
+
+type HaulBooks = {
+  farms: Farms
+  stock: Record<Good, number>
+  stockOwner: Partial<Record<Good, number>>
+  stockAsk: Partial<Record<Good, number>>
+  wealth: Int32Array
+  prices: Record<Good, number>
+  targets: Map<number, Record<Good, number>>
+}
+
+/** Set for the month. Each shipped ton pays the toll and burns 0.3 t of grain. */
+let haulBooks: HaulBooks | null = null
+
+/** One whole ton from a farm, into the fuel bin, when the bin is under its target. The owner's own spare moves first. */
+function refillFuel(owner: number, structureId: number) {
+  const books = haulBooks
+  const bin = books?.farms.rows.find((row) => row.structureId === structureId)
+  const target = fuelGrain(structureId)
+  if (!books || !bin || owner < 0 || target <= 0 || (bin.store.grain ?? 0) >= target) return
+  const unit = books.prices.grain ?? WEST_EUROPE.grain?.price ?? PRICE_FLOOR
+  const sellers = books.farms.rows
+    .filter((row) => routes.farmIds.has(row.structureId) && row.owner >= 0 && row.structureId !== structureId)
+    .sort((a, b) => Number(a.owner !== owner) - Number(b.owner !== owner) || a.structureId - b.structureId)
+  const budget = new Map<number, number>()
+  for (const seller of sellers) {
+    if (!sellProtein(seller.structureId, "grain") || !buyerReaches(owner, seller.structureId)) continue
+    if (spareAt(books.farms, seller, "grain", books.targets, budget) < TON) continue
+    if (seller.owner !== owner) payFor(books.wealth, owner, seller.owner, unit, TON)
+    seller.store.grain = (seller.store.grain ?? 0) - TON
+    bin.store.grain = (bin.store.grain ?? 0) + TON
+    return
+  }
+}
+
+/** The toll leaves town. Fuel comes out of the house bin. A short bin buys one farm ton first, then tenths. Tenths are not imported. */
+function chargeHaul(owner: number, structureId: number, tons: number) {
+  const books = haulBooks
+  if (!books || owner < 0 || tons <= 0) return
+  credit(books.wealth, owner, -HAUL_TOLL * tons)
+  const bin = books.farms.rows.find((row) => row.structureId === structureId)
+  let left = tons * HAUL_GRAIN_HUNDREDTHS
+  for (let n = 0; n < tons && left > 0; n++) {
+    refillFuel(owner, structureId)
+    if (bin) {
+      const take = Math.min(bin.store.grain ?? 0, HAUL_GRAIN_HUNDREDTHS, left)
+      bin.store.grain = (bin.store.grain ?? 0) - take
+      left -= take
+    }
+  }
+  if (left <= 0) return
+  const unit = books.prices.grain ?? WEST_EUROPE.grain?.price ?? PRICE_FLOOR
+  const budget = new Map<number, number>()
+  const rows = books.farms.rows
+    .filter((row) => row.owner >= 0 && row.structureId !== structureId)
+    .sort((a, b) => Number(sellsRetail(a.structureId)) - Number(sellsRetail(b.structureId)) || a.structureId - b.structureId)
+  for (const row of rows) {
+    if (left <= 0) break
+    if (!sellProtein(row.structureId, "grain")) continue
+    const retail = sellsRetail(row.structureId)
+    const producer = routes.farmIds.has(row.structureId) || routes.workshopIds.has(row.structureId)
+    if (!retail && !producer) continue
+    if (producer && !buyerReaches(owner, row.structureId)) continue
+    const price = retail ? sellPrice(row.cost?.grain ?? unit) : unit
+    const room = retail ? (row.store.grain ?? 0) : spareAt(books.farms, row, "grain", books.targets, budget)
+    const lot = Math.floor(Math.min(left, room) / RETAIL_MIN) * RETAIL_MIN
+    if (lot < RETAIL_MIN) continue
+    if (row.owner !== owner) payFor(books.wealth, owner, row.owner, price, lot)
+    row.store.grain = (row.store.grain ?? 0) - lot
+    if (budget.has(row.owner)) budget.set(row.owner, Math.max(0, (budget.get(row.owner) ?? 0) - lot))
+    left -= lot
+  }
+}
 /** Logit temperature, as a fraction of the foreign price. A tenth of that price is a real edge. */
 const LOGIT_TAU = 0.1
 
@@ -746,39 +741,41 @@ function sourceFill(passes: readonly (readonly Draw[])[], need: number): number 
   return bill
 }
 
-/** Ton-weighted margin on this building's latest shipments. Exports keep the foreign price minus the price paid. Imports keep the buyer's price minus the foreign price. */
-function averageSpread(shipped: readonly Shipment[], way: "export" | "import"): string {
+/** Ton-weighted margin on this building's latest shipments, after the toll and the grain. */
+function averageSpread(shipped: readonly Shipment[], way: "export" | "import", prices: Record<Good, number>): string {
+  const haul = haulSpread(prices)
   let total = 0
   let tons = 0
   for (const item of shipped) {
     if (item.way !== way) continue
     const foreign = WEST_EUROPE[item.good]?.price
     if (foreign === undefined) continue
-    total += way === "export" ? foreign - item.dollars : item.dollars - foreign
+    const gap = way === "export" ? foreign - item.dollars : item.dollars - foreign
+    total += gap - haul
     tons += 1
   }
   if (tons === 0) return "—"
   return `${dollars(Math.round(total / tons))} per ton`
 }
 
-export function tradeLines(structure: Structure, holdings: Holdings, town: TownTrade, quotedFee?: number, _allowance = 0, _supplies = 0, _urbanTile = 0, _year = Number.POSITIVE_INFINITY, _foundedYear = 0): PropertyLine[] {
-  const trading = structure.kind === "trading-post" || (structure.kind === "caravan-house" && quotedFee !== undefined)
+export function tradeLines(structure: Structure, holdings: Holdings, town: TownTrade, caravanOpen = false): PropertyLine[] {
+  const trading = structure.kind === "trading-post" || (structure.kind === "caravan-house" && caravanOpen)
   if (!trading || structure.pending) return []
   const row = holdings.rows.find((item) => item.structureId === structure.id)
   if (!row || row.owner < 0) return []
   const bids = GOODS.filter((good) => {
     const foreign = WEST_EUROPE[good]
-    return foreign?.export && foreign.price - (town.prices[good] ?? 0) >= MIN_SPREAD
+    return foreign?.export && foreign.price - (town.prices[good] ?? 0) >= haulSpread(town.prices)
   })
     .map((good) => `${GOOD_LABEL[good]} ${dollars(town.prices[good] ?? 0)}`)
     .join(", ")
   const asks = GOODS.filter((good) => WEST_EUROPE[good] && WEST_EUROPE[good].import !== false)
-    .map((good) => `${GOOD_LABEL[good]} ${dollars((WEST_EUROPE[good] as Quote).price + MIN_SPREAD)}`)
+    .map((good) => `${GOOD_LABEL[good]} ${dollars((WEST_EUROPE[good] as Quote).price + haulSpread(town.prices))}`)
     .join(", ")
   const shipped = town.shipments.filter((item) => item.postId === structure.id)
   const lines: PropertyLine[] = [
-    { label: "Imports", value: averageSpread(shipped, "import") },
-    { label: "Exports", value: averageSpread(shipped, "export") },
+    { label: "Imports", value: averageSpread(shipped, "import", town.prices) },
+    { label: "Exports", value: averageSpread(shipped, "export", town.prices) },
     { label: "Bids", value: bids },
     { label: "Asks", value: asks },
   ]
@@ -838,16 +835,13 @@ export function townPriceRows(
   shipHouses: readonly ShipHouse[] = [],
   closedShops: ReadonlySet<number> = new Set(),
   buildNeeds: readonly { good: Good; hundredths: number }[] = [],
-  foundedYear = year,
+  _foundedYear = year,
   month = 0,
 ): { label: string; value: string; note?: string; sub?: string }[] {
   const stock = totalStock(farms, town)
   const ownedIds = new Set(holdings.rows.filter((row) => row.owner >= 0).map((row) => row.structureId))
   const owned = new Map(holdings.rows.filter((row) => row.owner >= 0).map((row) => [row.structureId, row]))
   const yearLows = lows.length > 0 ? lows : Array.from({ length: 12 }, () => low)
-  const houseFeesNow = new Map(shipHouses.map((house) => [house.structureId, house.fee]))
-  const bill = tradingBill(town, yearLows, urbanTile, town.feeWage ?? 0)
-  const fee = cheapFee(holdings, structures, houseFeesNow, bill.allowance, bill.supplies, bill.tile, year, foundedYear) ?? 0
   const plan = people
     ? planProtein(people, structures, owned, farms, town.prices, yearLows, terrain, feature, seed, year, town.proteinYear === year ? 1 : 0, town, urbanTile)
     : null
@@ -860,7 +854,6 @@ export function townPriceRows(
     monthlyUse(structures, people, low, ownedIds, terrain, feature, {
       farms,
       prices: town.prices,
-      fee,
       stock: town.stock,
       stockOwner: town.stockOwner,
       stockAsk: town.stockAsk ?? {},
@@ -873,14 +866,15 @@ export function townPriceRows(
       closedShops,
       buildNeeds,
       caravanStaff: new Map(shipHouses.map((house) => [house.structureId, house.staff])),
+      haulTons: town.shipments.length,
     })
   setBatchQuote(town, town.prices, closedShops)
-  const quote = quotedPrices(forSaleStock(farms, town.stock, targets), town.prices, fee, postCount, measure, month)
+  const quote = quotedPrices(forSaleStock(farms, town.stock, targets), town.prices, postCount, measure, month)
   if (people && plan) {
     quote.beer = beerClearing(people, plan.headOf, farms, closedShops, boughtQuotes(town, town.prices), town.stock)
     const priorRelease = {} as Record<Good, number>
     const openingPool = marketStructures(structures, owned).length === 0
-    for (const good of GOODS) priorRelease[good] = exportable(farms, town.stock, targets, good, openingPool) / TON
+    for (const good of GOODS) priorRelease[good] = sellableLocal(farms, targets, good) / TON
     applyProfitQuotes(quote, {
       people,
       headOf: plan.headOf,
@@ -903,6 +897,7 @@ export function townPriceRows(
       caravanStaff: new Map(shipHouses.map((house) => [house.structureId, house.staff])),
     })
   }
+  quote.livestock = Math.max(quote.livestock ?? PRICE_FLOOR, livestockPrice(quote))
   const selling = marketSale(farms, marketIds)
   const use = measure(quote)
   const rows = GOODS.map((good) => {
@@ -922,7 +917,7 @@ export function townPriceRows(
   return rows
 }
 
-/** Food, working-class clothing and leather, a year of fuel, and two urban tiles. A good on a shop or market shelf uses the average of those prices. */
+/** Food, working-class clothing and shoes, a year of fuel, and two urban tiles. A good on a shop or market shelf uses the average of those prices. */
 function livingParts(
   prices: Record<Good, number>,
   lows: readonly number[],
@@ -931,24 +926,22 @@ function livingParts(
 ): { board: number; fuel: number; tiles: number } {
   const price = (good: Good) => asking[good] ?? prices[good] ?? PRICE_FLOOR
   const board =
-    price("grain") * 0.1 +
-    ((price("fruit") + price("vegetables")) / 2) * 0.3 +
+    price("grain") * 0.2 +
+    ((price("fruit") + price("vegetables")) / 2) * 0.2 +
     price("meat") * 0.1 * 0.1 +
     price("fish") * 0.1 * 0.45 +
     price("dairy") * 0.4 * 0.45 +
     price("clothing") * 0.004 +
-    price("leather") * 0.002
+    price("shoes") * 0.002
   const woodYear = yearOfWood(lows)
-  const wood = price("wood")
-  const coal = price("coal")
-  const fuel = wood * 4 <= coal ? woodYear * wood : (woodYear / 4) * coal
+  const fuel = woodYear * price("wood")
   return { board, fuel, tiles: urbanTile * 2 }
 }
 
 /**
  * One household's year, and the smaller share for each extra person.
- * Food, working-class clothing and leather, a full year of fuel, and two
- * urban tiles. The extra share is food, clothing, and leather at three quarters.
+ * Food, working-class clothing and shoes, a full year of fuel, and two
+ * urban tiles. The extra share is food, clothing, and shoes at three quarters.
  */
 export function livingCosts(
   prices: Record<Good, number>,
@@ -960,18 +953,7 @@ export function livingCosts(
   return { full: Math.round(board + fuel + tiles), member: Math.round(board * 0.75) }
 }
 
-/** One year of the cost of living, plus six years of that cost without fuel and without the two urban tiles. */
-export function familyAllowance(
-  prices: Record<Good, number>,
-  lows: readonly number[],
-  urbanTile = 0,
-  asking: Partial<Record<Good, number>> = {},
-): number {
-  const { board, fuel, tiles } = livingParts(prices, lows, urbanTile, asking)
-  return Math.round(board + fuel + tiles + board * 6)
-}
-
-/** The full household cost: food, working-class clothing and leather, fuel, and two urban tiles. */
+/** The full household cost: food, working-class clothing and shoes, fuel, and two urban tiles. */
 export function costOfLiving(
   prices: Record<Good, number>,
   lows: readonly number[],
@@ -981,7 +963,7 @@ export function costOfLiving(
   return livingCosts(prices, lows, urbanTile, asking).full
 }
 
-/** Dollars a dowry leaves in the purse: this year's food and fuel, and the clothing and leather pantry. */
+/** Dollars a dowry leaves in the purse: this year's food and fuel, and the clothing and shoes pantry. */
 export function householdSupplyBill(
   people: People,
   payer: number,
@@ -999,8 +981,8 @@ export function householdSupplyBill(
   const family = familyPortions(people, head)
   const price = (good: Good) => prices[good] ?? PRICE_FLOOR
   const board =
-    price("grain") * 0.1 +
-    ((price("fruit") + price("vegetables")) / 2) * 0.3 +
+    price("grain") * 0.2 +
+    ((price("fruit") + price("vegetables")) / 2) * 0.2 +
     price("meat") * 0.01 +
     price("fish") * 0.045 +
     price("dairy") * 0.18
@@ -1011,13 +993,9 @@ export function householdSupplyBill(
     if (heatsHouse(structure, farms)) fires += 1
   }
   const woodYear = yearOfWood(lows)
-  const asking = marketSale(farms, fuelMarkets(structures, new Set(holdings.rows.filter((row) => row.owner >= 0).map((row) => row.structureId))))
-  const burnsWood = preferWood(prices, asking)
-  const fuelGood: Good = burnsWood ? "wood" : "coal"
-  const fuelTons = fires * (burnsWood ? woodYear : woodYear / 4)
-  const fuel = fuelTons * (asking[fuelGood] ?? price(fuelGood))
+  const fuel = fires * woodYear * price("wood")
   const floor = closetFloor(rank.get(head) ?? "poor") / TON
-  return Math.round(board * family.scale + fuel + floor * (price("clothing") + price("leather")))
+  return Math.round(board * family.scale + fuel + floor * (price("clothing") + price("shoes")))
 }
 
 /**
@@ -1067,7 +1045,6 @@ export function tradeMonth(
   retailRestock = new Map()
   retailReject = new Map()
   idleWoodOffices = new Set(idleWood)
-  houseFees = new Map(shipHouses.map((house) => [house.structureId, house.fee]))
   stateTill = 0
   stateSpent = 0
   const rows = farms.rows.map((row) => ({
@@ -1089,8 +1066,6 @@ export function tradeMonth(
   for (const good of GOODS) if (stock[good] == null) stock[good] = 0
   const owned = new Map(holdings.rows.filter((row) => row.owner >= 0).map((row) => [row.structureId, row]))
   const yearLows = lows.length > 0 ? lows : [low]
-  const bill = tradingBill(town, yearLows, urbanTile, town.feeWage ?? 0)
-  standardPostFee = postFee(bill.allowance, bill.supplies, bill.tile, year, foundedYear)
   const protein = planProtein(people, structures, owned, nextFarms, town.prices, yearLows, terrain, feature, seed, year, month, town, urbanTile)
   bindProteinSales(protein.sources, protein.farmsteads)
   const shipping = new Map(shipHouses.map((house) => [house.structureId, house]))
@@ -1101,7 +1076,7 @@ export function tradeMonth(
       return structure.kind === "caravan-house" && shipping.has(structure.id)
     })
     .map((structure) => owned.get(structure.id) as Holding)
-    .sort((a, b) => feeFor(a) - feeFor(b) || a.structureId - b.structureId)
+    .sort((a, b) => a.structureId - b.structureId)
   const slots = tradeSlots(structures, owned, shipHouses)
 
   const shipments: Shipment[] = []
@@ -1109,9 +1084,6 @@ export function tradeMonth(
   openInbound(posts, shipping, exported, shipments)
   const ownedIds = new Set(owned.keys())
   const targets = stockTargets(people, structures, owned, yearLows, terrain, feature, nextFarms, town.prices, protein, closedShops)
-  const priorRelease = {} as Record<Good, number>
-  const openingPool = marketStructures(structures, owned).length === 0
-  for (const good of GOODS) priorRelease[good] = exportable(nextFarms, stock, targets, good, openingPool) / TON
   installCloset(people, protein.headOf, protein.rank)
   const census = buildCensus(people, protein.headOf, protein.rank, protein.orders)
   rememberWalkScores(people, protein.headOf)
@@ -1122,33 +1094,22 @@ export function tradeMonth(
     if (!row || row.owner < 0) continue
     farmHeads.add(homeHead(protein.headOf, row.owner))
   }
-  const burnsWood = preferWood(town.prices, marketSale(nextFarms, fuelMarkets(structures, owned)))
   const woodYear = yearOfWood(yearLows)
-  const woodKeep = new Map<number, number>()
-  if (burnsWood) {
-    const fires = new Map<number, number>()
-    for (const structure of structures) {
-      const row = owned.get(structure.id)
-      if (!row || !heatsHouse(structure, nextFarms)) continue
-      fires.set(row.owner, (fires.get(row.owner) ?? 0) + 1)
-    }
-    for (const [owner, count] of fires) woodKeep.set(owner, Math.round(count * woodYear * TON))
-  }
   dryFruit(nextFarms, structures, owned, targets, high, precip)
-  const coalOwners = makeCoal(nextFarms, structures, owned, feature, month, woodKeep, town.prices)
   makeSpices(nextFarms, structures, owned, month)
-  const coalMakers = new Set<number>()
-  for (const owner of coalOwners) coalMakers.add(homeHead(protein.headOf, owner))
   const marketIds = marketStructures(structures, owned)
   bindRoutes(structures, ownedIds)
   bindFirmAsks(nextFarms)
   bindHaul(structures, nextFarms, roadBook, Math.round(Math.sqrt(terrain.length)))
   for (const row of nextFarms.rows) foldBin(row)
-  const fed = feedHouseholds(people, structures, owned, nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, posts, terrain, feature, seed, year, month, protein.orders, census, burnsWood, woodYear, coalMakers, starving, starveDue, farmHeads, foundedYear)
+  haulBooks = { farms: nextFarms, stock, stockOwner, stockAsk, wealth, prices: town.prices, targets }
+  cottageCraft(nextFarms, structures, owned, wealth, town.prices, targets, seed, year, month)
+  spinThread(nextFarms, structures, owned, people, census, wealth, town.prices, targets, seed, year, month)
+  const fed = feedHouseholds(people, structures, owned, nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, terrain, feature, seed, year, month, protein.orders, census, woodYear, starving, starveDue, farmHeads, foundedYear)
+  let haulTons = town.shipments.length
   const tradeContext = (): UseContext => ({
     farms: nextFarms,
     prices: town.prices,
-    fee: posts.length > 0 ? feeFor(posts[0]) : 0,
     stock,
     stockOwner,
     stockAsk,
@@ -1161,11 +1122,12 @@ export function tradeMonth(
     closedShops,
     buildNeeds: [...stateNeeds, ...familyNeeds],
     caravanStaff: new Map(shipHouses.map((house) => [house.structureId, house.staff])),
+    haulTons,
   })
   const use = monthlyUse(structures, people, low, ownedIds, terrain, feature, tradeContext())
   loadImportWagons(nextFarms, wealth, town.prices, targets, posts, shipping, [...stateNeeds, ...familyNeeds], seed, year, month, stock, stockOwner, stockAsk)
   assignShopSpecialties(nextFarms, structures, retailRanks, town.prices, wealth, seed, month, year, closedShops)
-  fillShelves(nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, posts, month)
+  fillShelves(nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, month)
   const foodNeeds = fed.needs.filter((need) => need.food)
   const shopNeeds = fed.needs.filter((need) => !need.food)
   const funders = new Map<number, number[]>()
@@ -1175,18 +1137,18 @@ export function tradeMonth(
       funders.set(head, [head, ...members.filter((id) => id !== head).sort((a, b) => a - b)])
     }
   }
-  const short = withPersonalBooks(() => settleHouseholdNeeds(nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, posts, foodNeeds, funders))
+  const short = withPersonalBooks(() => settleHouseholdNeeds(nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, foodNeeds, funders))
   if (year >= foundedYear + 5) markHunger(fed.attempted, short, farmHeads, census, starving, starveDue, starveRoll, year, month)
   const hungry = new Set<number>()
   for (let id = 0; id < starving.length; id++) if (starving[id] === 1 && homeHead(protein.headOf, id) === id) hungry.add(id)
-  withPersonalBooks(() => settleHouseholdNeeds(nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, posts, shopNeeds.filter((need) => farmHeads.has(need.head) || !hungry.has(need.head))))
+  withPersonalBooks(() => settleHouseholdNeeds(nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, shopNeeds.filter((need) => farmHeads.has(need.head) || !hungry.has(need.head))))
   withPersonalBooks(() => buyBirthdayBeer(people, nextFarms, wealth, town.prices, census, month, year, seed, closedShops))
   const living = livingCosts(town.prices, yearLows, urbanTile, marketSale(nextFarms, retailShelves(structures, owned)))
   grantBirthdaySeeds(wealth, { ...people, starving }, holdings.rows, month, living.full, living.member)
   if (month === 10) {
     for (const post of posts) {
       const staff = shipping.get(post.structureId)?.staff
-      feedPostGrain(post, nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, marketIds, feeFor(post), staff == null ? 3 : 5 + staff)
+      feedPostGrain(post, nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, marketIds, staff == null ? 3 : 4)
     }
   }
   if (month === 0) {
@@ -1194,21 +1156,22 @@ export function tradeMonth(
       const house = shipping.get(post.structureId)
       feedPost(post, nextFarms, stock, stockOwner, town.prices, year, seed, house ? 0.1 : 0.05, house != null)
     }
-    feedFarms(structures, owned, nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, marketIds, posts, terrain, feature, year, seed)
-    feedShops(structures, owned, nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, marketIds, posts, year, seed, closedShops)
+    feedFarms(structures, owned, nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, marketIds, terrain, feature, year, seed)
+    feedShops(structures, owned, nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, marketIds, year, seed, closedShops)
   }
   for (const post of posts) {
     if (!shipping.has(post.structureId)) continue
-    feedCaravanBarrels(post, nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, marketIds, feeFor(post), year, month, seed)
+    feedCaravanBarrels(post, nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, marketIds, year, month, seed)
   }
-  feedBrewerBarrels(structures, owned, nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, marketIds, posts, year, month, seed, closedShops)
-  feedTraderLivestock(structures, owned, nextFarms, stock, stockOwner, stockAsk, wealth, { ...town.prices, livestock: livestockPrice(town.prices) }, targets, marketIds, posts, year, month, seed)
+  feedBrewerBarrels(structures, owned, nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, marketIds, year, month, seed, closedShops)
+  feedTraderLivestock(structures, owned, nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, marketIds, year, month, seed)
+  const priorRelease = {} as Record<Good, number>
+  for (const good of GOODS) priorRelease[good] = sellableLocal(nextFarms, targets, good) / TON
   const prices = { ...town.prices }
   for (const good of GOODS) if (prices[good] == null) prices[good] = WEST_EUROPE[good]?.price ?? PRICE_FLOOR
-  const feeNow = posts.length > 0 ? feeFor(posts[0]) : 0
   const measure = (marks?: Record<Good, number>) =>
     monthlyUse(structures, people, low, ownedIds, terrain, feature, { ...tradeContext(), marks })
-  const shopMarks = quotedPrices(forSaleStock(nextFarms, stock, targets), prices, feeNow, slots, measure, month)
+  const shopMarks = quotedPrices(forSaleStock(nextFarms, stock, targets), prices, slots, measure, month)
   shopMarks.beer = beerClearing(people, census.headOf, nextFarms, closedShops, batchQuote ?? prices, stock)
   applyProfitQuotes(shopMarks, {
     people,
@@ -1231,8 +1194,8 @@ export function tradeMonth(
     importBids: importBidRecord(),
     caravanStaff: new Map(shipHouses.map((house) => [house.structureId, house.staff])),
   })
-  runShops(structures, owned, nextFarms, stock, stockOwner, stockAsk, wealth, prices, targets, marketIds, posts, month, shopMarks, closedShops)
-  restock(nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, marketIds, posts, protein.orders, protein.headOf)
+  runShops(structures, owned, nextFarms, stock, stockOwner, stockAsk, wealth, prices, targets, marketIds, month, shopMarks, closedShops)
+  restock(nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, marketIds, protein.orders, protein.headOf)
   const openNeeds = familyNeeds.map((need) => ({ ...need }))
   const bought: { structureId: number; good: Good; taken: number }[] = []
   const buySites = (finish: boolean) => {
@@ -1241,7 +1204,7 @@ export function tradeMonth(
       const buyer = need.buyer < 0 ? -1 : need.buyer
       const want = need.hundredths
       const roundImport = finish && want < TON && constructionBidTons(nextFarms, targets, prices, need.good, want, buyer, need.structureId) === 1
-      const fill = buyBuild(nextFarms, stock, stockOwner, stockAsk, wealth, buyer, need.good, want, prices, targets, feeNow, roundImport, need.structureId)
+      const fill = buyBuild(nextFarms, stock, stockOwner, stockAsk, wealth, buyer, need.good, want, prices, targets, roundImport, need.structureId)
       if (fill.taken <= 0) continue
       const spare = fill.taken - want
       if (spare > 0) {
@@ -1258,12 +1221,12 @@ export function tradeMonth(
     if (need.hundredths <= 0) continue
     const row = nextFarms.rows.find((item) => item.structureId === need.structureId)
     if (!row) continue
-    takeState(nextFarms, stock, stockOwner, stockAsk, wealth, row, need.good, need.hundredths, prices, targets, feeNow)
+    takeState(nextFarms, stock, stockOwner, stockAsk, wealth, row, need.good, need.hundredths, prices, targets)
   }
   for (const need of pantryOrders(nextFarms, structures, staffedOffices)) {
     const row = nextFarms.rows.find((item) => item.structureId === need.structureId)
     if (!row) continue
-    takeState(nextFarms, stock, stockOwner, stockAsk, wealth, row, need.good, need.hundredths, prices, targets, feeNow)
+    takeState(nextFarms, stock, stockOwner, stockAsk, wealth, row, need.good, need.hundredths, prices, targets)
   }
   buySites(true)
   for (const good of GOODS) {
@@ -1297,11 +1260,13 @@ export function tradeMonth(
         continue
       }
       const before = movedTons
-      while (spread >= MIN_SPREAD && movedTons < cap && exportRank(exportable(nextFarms, stock, targets, offer.good, includePool), use[offer.good] ?? 0, offer.good, month) !== null) {
+      const floor = haulSpread(prices)
+      while (spread >= floor && movedTons < cap && exportRank(exportable(nextFarms, stock, targets, offer.good, includePool), use[offer.good] ?? 0, offer.good, month) !== null) {
         if (spareAt(nextFarms, row, offer.good, targets, new Map()) < TON) break
         row.store[offer.good] = (row.store[offer.good] ?? 0) - TON
         credit(wealth, row.owner, offer.price)
         credit(wealth, post.owner, spread)
+        chargeHaul(post.owner, post.structureId, 1)
         noteLedger(offer.good, TON, offer.price, "sold")
         exported.add(offer.good)
         shipments.push({ postId: post.structureId, good: offer.good, way: "export", dollars: offer.price })
@@ -1314,9 +1279,13 @@ export function tradeMonth(
     }
   }
 
+  const priorHaul = haulTons
+  haulTons = shipments.length
+  use.grain += HAUL_GRAIN * (haulTons - priorHaul)
+
   const dealt = rollWorkshopYear(town.bought, town.sold, town.surplus, use, nextFarms, targets, month)
   clearWholesale()
-  const desired = quotedPrices(forSaleStock(nextFarms, stock, targets), prices, feeNow, slots, measure, month)
+  const desired = quotedPrices(forSaleStock(nextFarms, stock, targets), prices, slots, measure, month)
   desired.beer = beerClearing(people, census.headOf, nextFarms, closedShops, batchQuote ?? prices, stock)
   const firmContext: ProfitQuote = {
     people,
@@ -1342,15 +1311,13 @@ export function tradeMonth(
   applyProfitQuotes(desired, firmContext)
   quoteFirmPrices(firmContext, month, year)
   for (const good of GOODS) prices[good] = glidePrice(prices[good], desired[good])
-  prices.livestock = livestockPrice(prices)
+  prices.livestock = Math.max(prices.livestock, livestockPrice(prices))
 
   const resourceSpent = stateSpent
   const resourceReceived = stateTill
   const toTreasury = resourceReceived - resourceSpent
   books = null
   idleWoodOffices = new Set()
-  houseFees = new Map()
-  standardPostFee = 1
   stateTill = 0
   stateSpent = 0
   sellProtein = () => true
@@ -1362,7 +1329,7 @@ export function tradeMonth(
   const posted = stockPost
   stockPost = {}
   haul = emptyHaul()
-  const nextTown = rememberFeePrices({
+  const nextTown = {
     prices,
     stock,
     stockOwner,
@@ -1371,11 +1338,6 @@ export function tradeMonth(
     shipments,
     proteinYear: year,
     proteinPick: storeProteinPick(protein.orders, people, protein.headOf),
-    feePrices: town.feePrices,
-    feeTile: town.feeTile,
-    feeWage: town.feeWage,
-    priceSum: town.priceSum,
-    priceMonths: town.priceMonths,
     retail: rollRetail(town.retail),
     use,
     bought: dealt.bought,
@@ -1383,7 +1345,7 @@ export function tradeMonth(
     surplus: dealt.surplus,
     ...rollSectorProfit(town, { ...people, income }, structures, holdings, nextFarms),
     importBids: bidRecord,
-  })
+  }
   return {
     people: { ...people, wealth, income, incomeLog, starving, starveDue, starveRoll },
     farms: nextFarms,
@@ -1424,12 +1386,13 @@ function glidePrice(price: number, desired: number): number {
   return Math.min(PRICE_CEILING, Math.max(PRICE_FLOOR, next))
 }
 
-/** One ton of livestock is worth 0.8 t of meat, 0.1 t of hide, and 10 t of dairy, at those town prices. */
+/** Lowest town price for a ton of livestock: 0.5 t of meat, 0.1 t of hide, 0.05 t of wax, and 10 t of dairy. */
 function livestockPrice(prices: Record<Good, number>): number {
   const meat = prices.meat ?? PRICE_FLOOR
   const hide = prices.hide ?? PRICE_FLOOR
+  const wax = prices.wax ?? PRICE_FLOOR
   const dairy = prices.dairy ?? PRICE_FLOOR
-  return Math.min(PRICE_CEILING, Math.max(PRICE_FLOOR, Math.round(meat * 0.8 + hide * 0.1 + dairy * 10)))
+  return Math.min(PRICE_CEILING, Math.max(PRICE_FLOOR, Math.round(meat * 0.5 + hide * 0.1 + wax * 0.05 + dairy * 10)))
 }
 
 /** Months of stock. Null when the good is neither used nor stored. */
@@ -1439,12 +1402,11 @@ function coverMonths(stock: number, use: number): number | null {
   return (stock / TON) / use
 }
 
-function tradeEnds(good: Good, fee: number): { list: number | null; bid: number | null; ask: number | null } {
+function tradeEnds(good: Good): { list: number | null; bid: number | null; ask: number | null } {
   const foreign = WEST_EUROPE[good]
   if (!foreign) return { list: null, bid: null, ask: null }
-  const charge = fee > 0 ? fee : 0
-  const bid = foreign.export ? Math.max(PRICE_FLOOR, foreign.price - charge) : null
-  const ask = foreign.import === false ? null : foreign.price + charge
+  const bid = foreign.export ? Math.max(PRICE_FLOOR, foreign.price) : null
+  const ask = foreign.import === false ? null : foreign.price
   return { list: foreign.price, bid, ask }
 }
 
@@ -1463,14 +1425,14 @@ function coverLimits(good: Good, month: number): { low: number; high: number } {
   return { low: reserve, high: reserve }
 }
 
-function saturations(stock: Record<Good, number>, use: Record<Good, number>, fee: number, posts: number, month: number): { imports: number; exports: number } {
+function saturations(stock: Record<Good, number>, use: Record<Good, number>, posts: number, month: number): { imports: number; exports: number } {
   const slots = posts * 12
   let exportPile = 0
   let importPile = 0
   for (const good of GOODS) {
     const cover = coverMonths(stock[good] ?? 0, use[good] ?? 0)
     if (cover === null) continue
-    const ends = tradeEnds(good, fee)
+    const ends = tradeEnds(good)
     const band = coverLimits(good, month)
     const tons = (stock[good] ?? 0) / TON
     if (cover > band.high && ends.bid !== null) exportPile += Math.max(0, tons - band.high * (use[good] ?? 0))
@@ -1492,11 +1454,10 @@ function desiredPrice(
   posted: number,
   stock: number,
   use: number,
-  fee: number,
   pressure: { imports: number; exports: number },
   month: number,
 ): number {
-  const ends = tradeEnds(good, fee)
+  const ends = tradeEnds(good)
   const sticker = Math.min(PRICE_CEILING, Math.max(PRICE_FLOOR, posted))
   const cover = coverMonths(stock, use)
   if (cover === null) return clampPrice(ends.list ?? sticker)
@@ -1523,9 +1484,7 @@ const BEER_YEAR_OUTPUT = 36
 function beerRecipeCost(prices: Record<Good, number>): number {
   const grain = prices.grain ?? PRICE_FLOOR
   const wood = prices.wood ?? PRICE_FLOOR
-  const coal = prices.coal ?? PRICE_FLOOR
-  const batch = Math.min(grain + 2 * wood, grain + coal / 2)
-  return clampPrice(Math.round(batch / 3))
+  return clampPrice(Math.round((grain + 2 * wood) / 3))
 }
 
 function beerMakers(farms: Farms, closedShops: ReadonlySet<number>): number {
@@ -1641,10 +1600,11 @@ function wholesaleForShelf(cap: number): number {
 const PURCHASE_SHARE: Partial<Record<Good, number>> = {
   spices: 0.05,
   leather: 0.5,
+  shoes: 0.5,
   clothing: 0.3,
   textiles: 0.1,
-  salt: 0.05,
-  "steel-tools": 0.3,
+  salt: 0.2,
+  "iron-tools": 0.3,
   "wagon-parts": 0.3,
   barrels: 0.4,
 }
@@ -1659,21 +1619,23 @@ const PROFIT_GOODS: readonly Good[] = [
   "cured-fish",
   "cured-meat",
   "leather",
+  "spun-thread",
   "textiles",
   "clothing",
-  "steel-parts",
-  "steel-tools",
-  "steel",
+  "shoes",
+  "iron-parts",
+  "iron-tools",
+  "iron",
   "wagon-parts",
 ]
 /** Fungible raw materials whose quote follows last month's wagon list. */
-const RAW_TRADE: readonly Good[] = ["grain", "fiber", "coal", "salt", "lime", "wood"]
+const RAW_TRADE: readonly Good[] = ["grain", "fiber", "hide", "coal", "salt", "lime", "wood", "livestock"]
 
 /** Tons one maker can sell in a year before the releasable pile is added. */
 const YEAR_OUTPUT: Partial<Record<Good, { specialty: ShopSpecialty; tons: number }>> = {
   lumber: { specialty: "sawmill", tons: 72 },
-  "steel-parts": { specialty: "blacksmith", tons: 3 },
-  "steel-tools": { specialty: "blacksmith", tons: 6 },
+  "iron-parts": { specialty: "blacksmith", tons: 3 },
+  "iron-tools": { specialty: "blacksmith", tons: 6 },
   "cured-fish": { specialty: "smokehouse", tons: 12 },
   "cured-meat": { specialty: "smokehouse", tons: 12 },
   cheese: { specialty: "creamery", tons: 6 },
@@ -1737,17 +1699,17 @@ function clearWalkScores() {
 const WHOLESALE_MULTIPLE: Partial<Record<Good, number>> = {
   lumber: 3,
   barrels: 3,
-  "steel-parts": 3,
+  "iron-parts": 3,
 }
 
-/** The foreign price plus the trader's minimum margin. Null when the good cannot be imported. */
-function importCeiling(good: Good): number | null {
+/** The foreign price plus this month's haul cost. Null when the good cannot be imported. */
+function importCeiling(good: Good, prices: Partial<Record<Good, number>>): number | null {
   const foreign = WEST_EUROPE[good]
   if (!foreign || foreign.import === false) return null
-  return foreign.price + MIN_SPREAD
+  return foreign.price + haulSpread(prices)
 }
 
-/** Top of the search. Lumber, barrels, and steel parts stop at three times the foreign price. */
+/** Top of the search. Lumber, barrels, and iron parts stop at three times the foreign price. */
 function searchCap(good: Good): number {
   const foreign = WEST_EUROPE[good]
   const multiple = WHOLESALE_MULTIPLE[good]
@@ -1764,27 +1726,22 @@ function inputUnit(good: Good, prices: Record<Good, number>): number {
 function recipeCost(good: Good, prices: Record<Good, number>): number | null {
   const made = outputCostPerTon(good)
   if (made !== null) return made
-  if (good === "spices") return 10 * inputUnit("vegetables", prices) + 0.02 * inputUnit("textiles", prices) + 4 * inputUnit("wood", prices)
+  if (good === "spun-thread") return inputUnit("fiber", prices)
+  if (good === "spices") return 10 * inputUnit("vegetables", prices) + 4 * inputUnit("wood", prices)
   if (good === "dried-fruit") return 5 * inputUnit("fruit", prices)
   return null
 }
 
 function makerCount(good: Good, farms: Farms, closedShops: ReadonlySet<number>): number {
   const specialty = YEAR_OUTPUT[good]?.specialty
-  if (specialty) {
-    let makers = 0
-    for (const row of farms.rows) if (row.specialty === specialty && !closedShops.has(row.structureId)) makers += 1
-    return makers
-  }
-  const crop = good === "spices" ? "vegetables" : good === "dried-fruit" ? "fruit" : null
-  if (!crop) return 0
+  if (!specialty) return 0
   let makers = 0
-  for (const row of farms.rows) if (row.uses.includes(crop)) makers += 1
+  for (const row of farms.rows) if (row.specialty === specialty && !closedShops.has(row.structureId)) makers += 1
   return makers
 }
 
 function yearTons(good: Good): number {
-  return YEAR_OUTPUT[good]?.tons ?? (good === "spices" ? 0.5 : good === "dried-fruit" ? 1 : 0)
+  return YEAR_OUTPUT[good]?.tons ?? 0
 }
 
 /**
@@ -1801,7 +1758,7 @@ function exportTons(
   releasable: number,
 ): number {
   const foreign = WEST_EUROPE[good]
-  if (!foreign?.export || foreign.price <= 0 || releasable <= 0 || foreign.price - price < MIN_SPREAD) return 0
+  if (!foreign?.export || foreign.price <= 0 || releasable <= 0 || foreign.price - price < haulSpread(priorPrices)) return 0
   const ranked: { spread: number; tons: number; self: boolean }[] = [{ spread: foreign.price - price, tons: releasable, self: true }]
   for (const other of GOODS) {
     if (other === good) continue
@@ -1809,7 +1766,7 @@ function exportTons(
     if (!quote?.export || quote.price <= 0) continue
     const spread = quote.price - (priorPrices[other] ?? 0)
     const tons = priorRelease[other] ?? 0
-    if (spread < MIN_SPREAD || tons <= 0) continue
+    if (spread < haulSpread(priorPrices) || tons <= 0) continue
     ranked.push({ spread, tons, self: false })
   }
   ranked.sort((a, b) => b.spread - a.spread || Number(a.self) - Number(b.self))
@@ -1893,7 +1850,7 @@ function paySteps(good: Good, context: ProfitQuote): PayStep[] {
     const wear = wearChances(ages, CLOTH_CHANCE[standing])
     const lot = closetFloor(standing) / TON
     if (good === "clothing") pushElastic(steps, good, wear.cloth, score, lot, share, true)
-    else if (good === "leather") pushElastic(steps, good, wear.leather, score, lot, share, true)
+    else if (good === "shoes") pushElastic(steps, good, wear.shoes, score, lot, share, true)
     else if (good === "spices") {
       const spice = SPICE_CHANCE[standing]
       if (spice) pushElastic(steps, good, spice, score, 0.1, share, true)
@@ -1906,22 +1863,18 @@ function paySteps(good: Good, context: ProfitQuote): PayStep[] {
     const score = scoreOf.get(row.owner) ?? 0
     const scale = structure.kind === "farmstead" ? dryFarmScale(structure, context.terrain, context.feature) : 0
     if (structure.kind === "farmstead" && good === "leather") pushElastic(steps, good, Math.min(1, 0.05 * scale), score, 0.1, share, true)
-    if (structure.kind === "farmstead" && good === "textiles") {
-      const step = payStep(FARM_TEXTILE_PER_THOUSAND * scale, score, 0.1, share, true)
-      if (step) steps.push(step)
-    }
-    if (structure.kind === "farmstead" && good === "steel-tools") pushElastic(steps, good, Math.min(1, 0.1 * scale), score, 0.1, share, true)
+    if (structure.kind === "farmstead" && good === "iron-tools") pushElastic(steps, good, Math.min(1, 0.1 * scale), score, 0.1, share, true)
     if (good === "textiles" && row.specialty === "creamery" && !context.closedShops.has(structure.id)) {
-      const step = payStep(0.005, score, 0.1, share, true)
+      const step = payStep(0.002, score, 0.1, share, true)
       if (step) steps.push(step)
     }
     if (good === "barrels" && row.specialty === "brewer" && !context.closedShops.has(structure.id)) {
       const step = payStep(0.05, score, 1, share, false)
       if (step) steps.push(step)
     }
-    if (structure.kind === "trading-post" && (good === "leather" || good === "steel-tools")) pushElastic(steps, good, 0.05, score, 0.1, share, true)
+    if (structure.kind === "trading-post" && (good === "leather" || good === "iron-tools")) pushElastic(steps, good, 0.05, score, 0.1, share, true)
     if (structure.kind === "caravan-house" && context.caravanStaff?.has(structure.id)) {
-      if (good === "leather" || good === "steel-tools") pushElastic(steps, good, 0.1, score, 0.1, share, true)
+      if (good === "leather" || good === "iron-tools") pushElastic(steps, good, 0.1, score, 0.1, share, true)
       else {
         const tons = good === "wagon-parts" ? 0.1 : good === "barrels" ? 0.05 : 0
         const lot = good === "barrels" ? 1 : 0.1
@@ -1937,20 +1890,20 @@ function paySteps(good: Good, context: ProfitQuote): PayStep[] {
 function addTradeBreaks(good: Good, context: ProfitQuote, floor: number, cap: number, candidates: Set<number>) {
   const foreign = WEST_EUROPE[good]
   if (foreign?.export) {
-    const bid = foreign.price - MIN_SPREAD
+    const bid = foreign.price - haulSpread(context.priorPrices)
     if (bid >= floor && bid <= cap) candidates.add(bid)
     for (const other of GOODS) {
       if (other === good) continue
       const quote = WEST_EUROPE[other]
       if (!quote?.export || (context.priorRelease[other] ?? 0) <= 0) continue
       const spread = quote.price - (context.priorPrices[other] ?? 0)
-      if (spread < MIN_SPREAD) continue
+      if (spread < haulSpread(context.priorPrices)) continue
       const ahead = foreign.price - (spread + 1)
       if (ahead >= floor && ahead <= cap) candidates.add(ahead)
     }
   }
   if (foreign && foreign.import !== false && context.inSlots > 0) {
-    const ask = foreign.price + MIN_SPREAD
+    const ask = foreign.price + haulSpread(context.priorPrices)
     if (ask >= floor && ask <= cap) candidates.add(ask)
     for (const other of GOODS) {
       if (other === good) continue
@@ -1958,7 +1911,7 @@ function addTradeBreaks(good: Good, context: ProfitQuote, floor: number, cap: nu
       const quote = WEST_EUROPE[other]
       if (tons <= 0 || !quote || quote.import === false) continue
       const margin = (context.priorPrices[other] ?? 0) - quote.price
-      if (margin < MIN_SPREAD) continue
+      if (margin < haulSpread(context.priorPrices)) continue
       const ahead = foreign.price + margin + 1
       if (ahead >= floor && ahead <= cap) candidates.add(ahead)
     }
@@ -1966,32 +1919,35 @@ function addTradeBreaks(good: Good, context: ProfitQuote, floor: number, cap: nu
 }
 
 /** Lowest quote in the search. The lower of 1.2 times the recipe and the import ask. A good that cannot be imported keeps the recipe floor. */
-function quoteFloor(good: Good, cost: number): number {
+function quoteFloor(good: Good, cost: number, prices: Partial<Record<Good, number>>): number {
   const markup = clampPrice(Math.round(cost * WORKSHOP_MARGIN))
-  const ask = importCeiling(good)
+  const ask = importCeiling(good, prices)
   return ask === null ? markup : Math.min(markup, ask)
 }
 
 /**
  * Town quote for one processed good. Every dollar from the floor to the cap is in play.
  * Profit rises with the price while the tons stay put, so each plateau is scored at its top dollar:
- * a household walk-away, the dollar that still beats a rival's export spread, and the foreign price minus $20.
+ * a household walk-away, the dollar that still beats a rival's export spread, and the foreign price minus this month's haul cost.
  * Export tons are a rank fill of last month's slots. Imports are last month's inbound slots at the price each one implies, repeated across the year.
  */
 function profitClearing(good: Good, context: ProfitQuote): number {
   const cap = searchCap(good)
   const recipe = recipeCost(good, context.priorPrices)
-  const cost = clampPrice(Math.round(recipe ?? importCeiling(good) ?? PRICE_FLOOR))
-  const makers = makerCount(good, context.farms, context.closedShops)
-  if (recipe === null || makers <= 0) return importCoverPrice(good, context.priorPrices[good] ?? PRICE_FLOOR, context)
-  const floor = quoteFloor(good, cost)
+  const cost = clampPrice(Math.round(recipe ?? importCeiling(good, context.priorPrices) ?? PRICE_FLOOR))
+  const workshops = makerCount(good, context.farms, context.closedShops)
+  const pile = sellableLocal(context.farms, context.targets, good) / TON
+  // No workshop and no sellable lot is priced from import supply. A recipe is required before a barn counts.
+  if (workshops <= 0 && (pile <= 0 || recipe === null)) return importCoverPrice(good, context.priorPrices[good] ?? PRICE_FLOOR, context)
+  const floor = quoteFloor(good, cost, context.priorPrices)
   if (floor >= cap) return clampPrice(cap)
   const steps = paySteps(good, context)
   const stepped = steps.reduce((sum, step) => sum + step.tons, 0)
   const block = PURCHASE_SHARE[good] === undefined ? Math.max(0, (context.use[good] ?? 0) * 12 - stepped) : 0
-  const leftover = exportable(context.farms, context.stock, context.targets, good, context.includePool) / TON
-  const room = yearTons(good) + leftover / makers
-  const supply = (context.priorRelease[good] ?? 0) + yearTons(good) * makers
+  const year = workshops > 0 ? yearTons(good) : 0
+  const makers = Math.max(1, workshops)
+  const room = year + (workshops > 0 ? pile / workshops : pile)
+  const supply = workshops > 0 ? (context.priorRelease[good] ?? 0) + year * workshops : pile
   const candidates = new Set<number>([floor, cap])
   addTradeBreaks(good, context, floor, cap, candidates)
   for (const step of steps) if (step.ceiling >= floor && step.ceiling <= cap) candidates.add(step.ceiling)
@@ -2084,8 +2040,8 @@ function firmPrice(
   priorAsk: ReadonlyMap<number, Partial<Record<Good, number>>>,
 ): number {
   const recipe = recipeCost(good, context.priorPrices)
-  const cost = clampPrice(Math.round(recipe ?? importCeiling(good) ?? PRICE_FLOOR))
-  const floor = quoteFloor(good, cost)
+  const cost = clampPrice(Math.round(recipe ?? importCeiling(good, context.priorPrices) ?? PRICE_FLOOR))
+  const floor = quoteFloor(good, cost, context.priorPrices)
   const cap = good === "beer" ? PRICE_CEILING : searchCap(good)
   if (recipe === null || floor >= cap) return clampPrice(Math.min(floor, cap))
   const own = firmSupplyTons(good, self)
@@ -2167,7 +2123,7 @@ function quoteFirmPrices(context: ProfitQuote, month: number, year: number) {
   }
 }
 
-/** Highest wholesale salt quote whose shelf still fits 5% of some household's score on a tenth of a ton. */
+/** Highest wholesale salt quote whose shelf still fits 20% of some household's score on a tenth of a ton. */
 function saltCeiling(people: People, headOf: Int32Array): number | null {
   const members = new Map<number, number[]>()
   for (let id = 0; id < people.age.length; id++) {
@@ -2200,11 +2156,11 @@ function rawReserve(good: Good, month: number): { short: number; long: number } 
   return { short: season ?? COVER_SHORT, long: season ?? COVER_LONG }
 }
 
-/** Monthly tons of this good the inbound wagon would carry at this price. Other goods fill slots at last month's dollar margin. Empty room, and any slot this price outbids, is available once the price clears the foreign list by $20. */
+/** Monthly tons of this good the inbound wagon would carry at this price. Other goods fill slots at last month's dollar margin. Empty room, and any slot this price outbids, is available once the price clears the foreign list by this month's haul cost. */
 function importSupply(good: Good, price: number, context: ProfitQuote): number {
   const foreign = WEST_EUROPE[good]
   if (!foreign || foreign.import === false || context.inSlots <= 0) return 0
-  if (price < foreign.price + MIN_SPREAD) return 0
+  if (price < foreign.price + haulSpread(context.priorPrices)) return 0
   return importBidTons(good, price, context.inSlots, context)
 }
 
@@ -2212,7 +2168,7 @@ function importSupply(good: Good, price: number, context: ProfitQuote): number {
 function importBidTons(good: Good, price: number, offer: number, context: ProfitQuote): number {
   const foreign = WEST_EUROPE[good]
   if (!foreign || foreign.import === false || context.inSlots <= 0 || offer <= 0) return 0
-  if (price < foreign.price + MIN_SPREAD) return 0
+  if (price < foreign.price + haulSpread(context.priorPrices)) return 0
   const rows: { margin: number; tons: number; self: boolean }[] = [{ margin: price - foreign.price, tons: offer, self: true }]
   for (const other of GOODS) {
     if (other === good) continue
@@ -2220,7 +2176,7 @@ function importBidTons(good: Good, price: number, offer: number, context: Profit
     const quote = WEST_EUROPE[other]
     if (tons <= 0 || !quote || quote.import === false) continue
     const margin = (context.priorPrices[other] ?? 0) - quote.price
-    if (margin < MIN_SPREAD) continue
+    if (margin < haulSpread(context.priorPrices)) continue
     rows.push({ margin, tons, self: false })
   }
   rows.sort((a, b) => b.margin - a.margin || (a.self ? 1 : 0) - (b.self ? 1 : 0))
@@ -2237,30 +2193,30 @@ function importBidTons(good: Good, price: number, offer: number, context: Profit
 
 /**
  * Lowest town price that wins the tons this good actually bid.
- * No bid, or a bid list that fits on the wagon, stays at the foreign price plus $20.
+ * No bid, or a bid list that fits on the wagon, stays at the foreign price plus this month's haul cost.
  */
 function importCoverPrice(good: Good, posted: number, context: ProfitQuote): number {
   const foreign = WEST_EUROPE[good]
   if (!foreign || foreign.import === false) return posted
   const offer = context.importBids[good] ?? 0
-  if (offer <= 0 || context.inSlots <= 0) return foreign.price + MIN_SPREAD
+  if (offer <= 0 || context.inSlots <= 0) return foreign.price + haulSpread(context.priorPrices)
   let total = 0
   for (const item of GOODS) total += context.importBids[item] ?? 0
-  if (total <= context.inSlots) return foreign.price + MIN_SPREAD
+  if (total <= context.inSlots) return foreign.price + haulSpread(context.priorPrices)
   const want = Math.min(offer, context.inSlots)
-  const candidates = [foreign.price + MIN_SPREAD]
+  const candidates = [foreign.price + haulSpread(context.priorPrices)]
   for (const other of GOODS) {
     if (other === good) continue
     const tons = context.importBids[other] ?? 0
     const quote = WEST_EUROPE[other]
     if (tons <= 0 || !quote || quote.import === false) continue
     const margin = (context.priorPrices[other] ?? 0) - quote.price
-    if (margin < MIN_SPREAD) continue
+    if (margin < haulSpread(context.priorPrices)) continue
     candidates.push(foreign.price + margin + 1)
   }
   let qualified: number | null = null
   let most = 0
-  let mostPrice = foreign.price + MIN_SPREAD
+  let mostPrice = foreign.price + haulSpread(context.priorPrices)
   for (const price of candidates) {
     if (price < PRICE_FLOOR || price > PRICE_CEILING) continue
     const won = importBidTons(good, price, want, context)
@@ -2272,14 +2228,14 @@ function importCoverPrice(good: Good, posted: number, context: ProfitQuote): num
   }
   if (qualified !== null) return Math.round(qualified)
   if (most > 0) return Math.round(mostPrice)
-  return foreign.price + MIN_SPREAD
+  return foreign.price + haulSpread(context.priorPrices)
 }
 
 /** Tons of the monthly export wagon this price wins against last month's list. A wider dollar spread loads first. */
 function exportCoverTons(good: Good, price: number, offer: number, context: ProfitQuote): number {
   const foreign = WEST_EUROPE[good]
   if (!foreign?.export || context.outSlots <= 0 || offer <= 0) return 0
-  if (foreign.price - price < MIN_SPREAD) return 0
+  if (foreign.price - price < haulSpread(context.priorPrices)) return 0
   const rows: { spread: number; tons: number; self: boolean }[] = [{ spread: foreign.price - price, tons: offer, self: true }]
   for (const other of GOODS) {
     if (other === good) continue
@@ -2287,7 +2243,7 @@ function exportCoverTons(good: Good, price: number, offer: number, context: Prof
     const release = context.priorRelease[other] ?? 0
     if (!quote?.export || release <= 0) continue
     const spread = quote.price - (context.priorPrices[other] ?? 0)
-    if (spread < MIN_SPREAD) continue
+    if (spread < haulSpread(context.priorPrices)) continue
     rows.push({ spread, tons: release, self: false })
   }
   rows.sort((a, b) => b.spread - a.spread || (a.self ? 1 : 0) - (b.self ? 1 : 0))
@@ -2312,23 +2268,23 @@ function surplusFloor(posted: number, reserveTons: number, spare: number): numbe
 
 /**
  * Highest town price that still places this month's share of the surplus.
- * Open capacity stays at the foreign price minus $20. The quote steps down only while the tons are still short.
+ * Open capacity stays at the foreign price minus this month's haul cost. The quote steps down only while the tons are still short.
  * A pile that cannot win a ton at any price eases toward $1 with the size of the spare.
  */
 function exportCoverPrice(good: Good, surplus: number, months: number, posted: number, reserveTons: number, context: ProfitQuote): number {
   const foreign = WEST_EUROPE[good]
   if (surplus <= 0 || months <= 0) return Math.max(PRICE_FLOOR, Math.round(posted))
-  if (!foreign?.export || context.outSlots <= 0 || foreign.price - MIN_SPREAD < PRICE_FLOOR) return surplusFloor(posted, reserveTons, surplus)
+  if (!foreign?.export || context.outSlots <= 0 || foreign.price - haulSpread(context.priorPrices) < PRICE_FLOOR) return surplusFloor(posted, reserveTons, surplus)
   const want = Math.min(surplus / months, context.outSlots)
   if (want <= 0) return posted
-  const candidates = [foreign.price - MIN_SPREAD, PRICE_FLOOR]
+  const candidates = [foreign.price - haulSpread(context.priorPrices), PRICE_FLOOR]
   for (const other of GOODS) {
     if (other === good) continue
     const quote = WEST_EUROPE[other]
     const release = context.priorRelease[other] ?? 0
     if (!quote?.export || release <= 0) continue
     const spread = quote.price - (context.priorPrices[other] ?? 0)
-    if (spread < MIN_SPREAD) continue
+    if (spread < haulSpread(context.priorPrices)) continue
     candidates.push(foreign.price - (spread + 1))
   }
   let qualified: number | null = null
@@ -2406,14 +2362,14 @@ function assumedUse(use: Record<Good, number>): Record<Good, number> {
   return next
 }
 
-/** Local foods and hides have no export list. These are the highest town quotes they can reach. */
+/** Local foods and wax have no export list. These are the highest town quotes they can reach. */
 const LOCAL_PRICE_CAP: Partial<Record<Good, number>> = {
   fish: 100,
   meat: 200,
   dairy: 30,
   vegetables: 35,
   fruit: 45,
-  hide: 700,
+  wax: 700,
 }
 
 function priceCeiling(good: Good, localMonthly: number): number {
@@ -2427,15 +2383,14 @@ function priceMarks(
   stock: Record<Good, number>,
   use: Record<Good, number>,
   posted: Record<Good, number>,
-  fee: number,
   posts: number,
   month: number,
 ): Record<Good, number> {
   const demand = assumedUse(use)
-  const pressure = saturations(stock, demand, fee, posts, month)
+  const pressure = saturations(stock, demand, posts, month)
   const marks = {} as Record<Good, number>
   for (const good of GOODS) {
-    const quote = desiredPrice(good, posted[good] ?? PRICE_FLOOR, stock[good] ?? 0, demand[good] ?? 0, fee, pressure, month)
+    const quote = desiredPrice(good, posted[good] ?? PRICE_FLOOR, stock[good] ?? 0, demand[good] ?? 0, pressure, month)
     marks[good] = Math.min(quote, priceCeiling(good, use[good] ?? 0))
   }
   return marks
@@ -2444,13 +2399,12 @@ function priceMarks(
 function quotedPrices(
   stock: Record<Good, number>,
   posted: Record<Good, number>,
-  fee: number,
   posts: number,
   measure: (marks?: Record<Good, number>) => Record<Good, number>,
   month: number,
 ): Record<Good, number> {
-  const draft = priceMarks(stock, measure(undefined), posted, fee, posts, month)
-  return priceMarks(stock, measure(draft), posted, fee, posts, month)
+  const draft = priceMarks(stock, measure(undefined), posted, posts, month)
+  return priceMarks(stock, measure(draft), posted, posts, month)
 }
 
 /**
@@ -2493,11 +2447,11 @@ function exportOffers(
     const sellers = exportSellers(farms, targets, good, postId)
     const workshops = sellers.filter((row) => routes.workshopIds.has(row.structureId))
     const farmsSelling = sellers.some((row) => !routes.workshopIds.has(row.structureId))
-    if (farmsSelling && !missedTown.has(good) && foreign.price - town >= MIN_SPREAD) offers.push({ good, price: town, workshopId: null })
+    if (farmsSelling && !missedTown.has(good) && foreign.price - town >= haulSpread(prices)) offers.push({ good, price: town, workshopId: null })
     for (const row of workshops) {
       if (missedShop.has(`${row.structureId}:${good}`)) continue
       const ask = workshopAsk(row.structureId, good, town)
-      if (foreign.price - ask < MIN_SPREAD) continue
+      if (foreign.price - ask < haulSpread(prices)) continue
       offers.push({ good, price: ask, workshopId: row.structureId })
     }
   }
@@ -2586,7 +2540,7 @@ function localBuildLot(
   buyerSite: number,
 ): boolean {
   if (good === "lumber" || good === "wood") return false
-  const unit = offerPrice(good, prices, 0)
+  const unit = offerPrice(good, prices)
   const budget = new Map<number, number>()
   for (const row of farms.rows) {
     const kind = routes.kindOf.get(row.structureId)
@@ -2596,7 +2550,7 @@ function localBuildLot(
     if (!haulAllowed(row.structureId, buyerSite)) continue
     if (!sellProtein(row.structureId, good)) continue
     const office = kind === "construction-office"
-    const price = kind === "market" || (office && good !== "wood") ? sellPrice(row.cost?.[good] ?? unit) : workshopAsk(row.structureId, good, unit)
+    const price = kind === "market" || office ? sellPrice(row.cost?.[good] ?? unit) : workshopAsk(row.structureId, good, unit)
     if (buyer < 0 && !statePrice(good, price)) continue
     const room = office ? (row.store[good] ?? 0) : spareAt(farms, row, good, targets, budget)
     if (room >= RETAIL_MIN) return true
@@ -2633,7 +2587,7 @@ function gatherImportBids(
   const bids: ImportBid[] = []
   const qualifies = (good: Good) => {
     const foreign = WEST_EUROPE[good]
-    return !!foreign && foreign.import !== false && (prices[good] ?? 0) >= foreign.price + MIN_SPREAD
+    return !!foreign && foreign.import !== false && (prices[good] ?? 0) >= foreign.price + haulSpread(prices)
   }
   for (const id of routes.shopIds) {
     const shop = farms.rows.find((row) => row.structureId === id)
@@ -2762,13 +2716,11 @@ function feedFarms(
   prices: Record<Good, number>,
   targets: Map<number, Record<Good, number>>,
   marketIds: number[],
-  posts: Holding[],
   terrain: Uint8Array,
   feature: Uint8Array,
   year: number,
   seed: string,
 ) {
-  const fee = posts.length > 0 ? feeFor(posts[0]) : 0
   for (const structure of structures) {
     const row = owned.get(structure.id)
     if (!row) continue
@@ -2776,11 +2728,12 @@ function feedFarms(
     if (scale <= 0) continue
     const rng = mulberry32(hashSeed(`${seed}:farm-supply:${structure.id}:${year}`))
     const score = walkScores.get(row.owner) ?? 0
-    const tools = pricedChance("steel-tools", Math.min(1, 0.1 * scale), offerPrice("steel-tools", prices, fee), score, 0.1, PURCHASE_SHARE["steel-tools"] ?? 0)
-    const leather = pricedChance("leather", Math.min(1, 0.05 * scale), offerPrice("leather", prices, fee), score, 0.1, PURCHASE_SHARE.leather ?? 0)
-    if (rng() < tools) buyNeed(farms, stock, stockOwner, stockAsk, wealth, row.owner, "steel-tools", 10, prices, targets, marketIds, fee, "retail")
-    if (rng() < leather) buyNeed(farms, stock, stockOwner, stockAsk, wealth, row.owner, "leather", 10, prices, targets, marketIds, fee, "retail")
-    if (rng() < Math.min(1, 0.05 * scale)) buyNeed(farms, stock, stockOwner, stockAsk, wealth, row.owner, "textiles", 10, prices, targets, marketIds, fee, "retail")
+    const tools = pricedChance("iron-tools", Math.min(1, 0.1 * scale), offerPrice("iron-tools", prices), score, 0.1, PURCHASE_SHARE["iron-tools"] ?? 0)
+    const leather = pricedChance("leather", Math.min(1, 0.05 * scale), offerPrice("leather", prices), score, 0.1, PURCHASE_SHARE.leather ?? 0)
+    const parts = pricedChance("iron-parts", Math.min(1, 0.05 * scale), offerPrice("iron-parts", prices), score, 0.1, PURCHASE_SHARE["iron-tools"] ?? 0)
+    if (rng() < tools) buyNeed(farms, stock, stockOwner, stockAsk, wealth, row.owner, "iron-tools", 10, prices, targets, marketIds, "retail")
+    if (rng() < leather) buyNeed(farms, stock, stockOwner, stockAsk, wealth, row.owner, "leather", 10, prices, targets, marketIds, "retail")
+    if (rng() < parts) buyNeed(farms, stock, stockOwner, stockAsk, wealth, row.owner, "iron-parts", 10, prices, targets, marketIds, "retail")
   }
 }
 
@@ -2812,7 +2765,7 @@ type Census = {
   birthHeads: number[][]
   portionSum: number
   clothYear: number
-  leatherYear: number
+  shoeYear: number
   /** Tons of spices households expect at the base roll. Middle 1%, upper 2%, wealthy 3%, each of 0.1 t. */
   spiceYear: number
   /** Tons of salt households expect to use in a year. One roll of 2% per person, capped at one tenth of a ton. */
@@ -2833,7 +2786,7 @@ function buildCensus(people: People, headOf: Int32Array, rank: Map<number, Socia
   const birthHeads: number[][] = Array.from({ length: 12 }, () => [])
   let portionSum = 0
   let clothYear = 0
-  let leatherYear = 0
+  let shoeYear = 0
   let spiceYear = 0
   let saltYear = 0
   let beerHeads = 0
@@ -2879,10 +2832,10 @@ function buildCensus(people: People, headOf: Int32Array, rank: Map<number, Socia
     const standing = rank.get(head) ?? "poor"
     const wear = wearChances(list.map((id) => people.age[id] ?? 0), CLOTH_CHANCE[standing])
     clothYear += elasticRoll(wear.cloth, demandElasticity("clothing")).comfort * 0.1
-    leatherYear += elasticRoll(wear.leather, demandElasticity("leather")).comfort * 0.1
+    shoeYear += elasticRoll(wear.shoes, demandElasticity("shoes")).comfort * 0.1
     saltYear += Math.min(1, 0.02 * list.length) * 0.1
   }
-  return { headOf, rank, scale, members, birthHeads, portionSum, clothYear, leatherYear, spiceYear, saltYear, beerYear: beerHeads * 0.3, protein }
+  return { headOf, rank, scale, members, birthHeads, portionSum, clothYear, shoeYear, spiceYear, saltYear, beerYear: beerHeads * 0.3, protein }
 }
 
 /**
@@ -2890,13 +2843,14 @@ function buildCensus(people: People, headOf: Int32Array, rank: Map<number, Socia
  * are a year at a time. Clothing and leather each get one roll on the head's birthday.
  * Shortfalls are bought from the market after the shelves are filled.
  * A farm eats a food it grows in that crop's harvest month, and burns wood in February
- * when the holding yields it. Coal is taken in January when the kiln has run.
- * Everyone else buys in the head's birth month. Fruit or vegetables is an even
- * chance, or three to one toward the crop the farm grows, unless one costs more than ten
- * times the other. Then the household takes the cheaper one. A pick the household does not
- * grow and cannot cover becomes the other crop. A protein it does not produce and cannot
- * cover becomes dairy, then fish. Leftover food is kept only when the household produces it
- * or a workshop uses it. Anything else is wasted.
+ * when the holding yields it.
+ * Everyone else buys in the head's birth month. A farmstead household does not take fruit
+ * or vegetables, and the barn keeps both so the excess can be sold. For every other household,
+ * fruit or vegetables is an even chance unless one costs more than ten times the other. Then
+ * the household takes the cheaper one. A pick the household does not grow and cannot cover
+ * becomes the other crop. A protein it does not produce and cannot cover becomes dairy, then
+ * fish. Leftover food is kept only when the household produces it or a workshop uses it.
+ * Anything else is wasted.
  */
 function feedHouseholds(
   people: People,
@@ -2909,7 +2863,6 @@ function feedHouseholds(
   wealth: Int32Array,
   prices: Record<Good, number>,
   targets: Map<number, Record<Good, number>>,
-  posts: Holding[],
   terrain: Uint8Array,
   feature: Uint8Array,
   seed: string,
@@ -2917,16 +2870,13 @@ function feedHouseholds(
   month: number,
   orders: Map<number, Good[]>,
   census: Census,
-  burnsWood: boolean,
   woodYear: number,
-  coalMakers: ReadonlySet<number>,
   starving: Uint8Array,
   starveDue: Uint16Array,
   farmHeads: ReadonlySet<number>,
   foundedYear: number,
 ): { needs: HouseholdNeed[]; attempted: Set<number> } {
   const headOf = census.headOf
-  const fee = posts.length > 0 ? feeFor(posts[0]) : 0
   const needs: HouseholdNeed[] = []
   const attempted = new Set<number>()
   const starvationOn = year >= foundedYear + 5
@@ -2995,15 +2945,9 @@ function feedHouseholds(
     const record = rowOf.get(structure.id)
     if (structure.kind === "farmstead") {
       const uses = record?.uses ?? []
+      bag.keep.add("fruit")
+      bag.keep.add("vegetables")
       if (uses.includes("grain") || uses.includes("fiber")) bag.produced.add("grain")
-      if (uses.includes("vegetables")) {
-        bag.produced.add("vegetables")
-        bag.veg = true
-      }
-      if (uses.includes("fruit")) {
-        bag.produced.add("fruit")
-        bag.fruit = true
-      }
       if (uses.includes("livestock")) {
         bag.produced.add("dairy")
         bag.produced.add("meat")
@@ -3014,15 +2958,9 @@ function feedHouseholds(
         if (ground === Terrain.Sea || ground === Terrain.Fresh) bag.produced.add("fish")
         const cover = feature[tile]
         if (cover === Feature.Woodland || cover === Feature.Forest) woods += 1
-        if (cover === Feature.Woodland) {
-          bag.produced.add("fruit")
-          bag.produced.add("meat")
-        } else if (cover === Feature.Forest) {
-          bag.produced.add("vegetables")
-          bag.produced.add("meat")
-        } else if (cover === Feature.Wetland) bag.produced.add("meat")
+        if (cover === Feature.Woodland || cover === Feature.Forest || cover === Feature.Wetland) bag.produced.add("meat")
       }
-      if (woods > 0 || record?.fruitAge === 34) bag.wood = true
+      if (woods > 0) bag.wood = true
     }
     if (structure.kind === "workshop" && record?.specialty === "creamery") bag.keep.add("dairy")
     if (structure.kind === "workshop" && record?.specialty === "smokehouse") {
@@ -3042,7 +2980,7 @@ function feedHouseholds(
     if (have >= hundredths) return true
     const short = hundredths - have
     if (offered(good, head) < short) return false
-    const cost = Math.round((offerPrice(good, prices, fee) * short) / TON)
+    const cost = Math.round((offerPrice(good, prices) * short) / TON)
     return purseOf(head) >= cost
   }
   const eat = (head: number, good: Good, hundredths: number, food = false) => {
@@ -3053,6 +2991,7 @@ function feedHouseholds(
       if (!rows) return
       for (const row of rows) {
         if (left <= 0) break
+        if (good === "grain" && fuelGrain(row.structureId) > 0) continue
         const take = Math.min(row.store[good] ?? 0, left)
         row.store[good] -= take
         const spare = row.surplus?.[good] ?? 0
@@ -3083,8 +3022,7 @@ function feedHouseholds(
   const dueHeads = new Set<number>(census.birthHeads[month] ?? [])
   for (const [head, bag] of diets) {
     for (const good of DIET) if (bag.produced.has(good) && HARVEST_MONTH[good] === month) dueHeads.add(head)
-    if (burnsWood && bag.wood && month === 1) dueHeads.add(head)
-    if (!burnsWood && coalMakers.has(head) && month === 0) dueHeads.add(head)
+    if (bag.wood && month === 1) dueHeads.add(head)
   }
   if (starvationOn) {
     for (let id = 0; id < starving.length; id++) {
@@ -3121,20 +3059,22 @@ function feedHouseholds(
       const score = walkScores.get(head) ?? 0
       const lot = closetFloor(standing) / TON
       const rng = mulberry32(hashSeed(`${seed}:wear:${year}:${head}`))
-      const clothChance = pricedChance("clothing", wear.cloth, offerPrice("clothing", prices, fee), score, lot, PURCHASE_SHARE.clothing ?? 0)
-      const leatherChance = pricedChance("leather", wear.leather, offerPrice("leather", prices, fee), score, lot, PURCHASE_SHARE.leather ?? 0)
+      const clothChance = pricedChance("clothing", wear.cloth, offerPrice("clothing", prices), score, lot, PURCHASE_SHARE.clothing ?? 0)
+      const shoeChance = pricedChance("shoes", wear.shoes, offerPrice("shoes", prices), score, lot, PURCHASE_SHARE.shoes ?? 0)
       if (rng() < clothChance) drawCloset("clothing", 10)
-      if (rng() < leatherChance) drawCloset("leather", 10)
+      if (rng() < shoeChance) drawCloset("shoes", 10)
       const floor = closetFloor(standing)
       const clothHave = closetHeld("clothing")
-      const leatherHave = closetHeld("leather")
-      const leatherFloor = floor + (targets.get(head)?.leather ?? 0)
+      const shoeHave = closetHeld("shoes")
       if (clothHave < floor) needs.push({ head, good: "clothing", hundredths: Math.ceil((floor - clothHave) / RETAIL_MIN) * RETAIL_MIN, store: true })
-      if (leatherHave < leatherFloor) needs.push({ head, good: "leather", hundredths: Math.ceil((leatherFloor - leatherHave) / RETAIL_MIN) * RETAIL_MIN, store: true })
+      if (shoeHave < floor) needs.push({ head, good: "shoes", hundredths: Math.ceil((floor - shoeHave) / RETAIL_MIN) * RETAIL_MIN, store: true })
+      const leatherTarget = targets.get(head)?.leather ?? 0
+      const leatherHave = closetHeld("leather")
+      if (leatherHave < leatherTarget) needs.push({ head, good: "leather", hundredths: Math.ceil((leatherTarget - leatherHave) / RETAIL_MIN) * RETAIL_MIN, store: true })
       const spiceBase = SPICE_CHANCE[standing] ?? 0
       if (spiceBase > 0) {
         const spice = mulberry32(hashSeed(`${seed}:spice:${year}:${head}`))
-        const spiceChance = pricedChance("spices", spiceBase, offerPrice("spices", prices, fee), score, 0.1, PURCHASE_SHARE.spices ?? 0)
+        const spiceChance = pricedChance("spices", spiceBase, offerPrice("spices", prices), score, 0.1, PURCHASE_SHARE.spices ?? 0)
         if (spice() < spiceChance) drawCloset("spices", 10)
         const spiceHave = closetHeld("spices")
         if (spiceHave < 10) needs.push({ head, good: "spices", hundredths: Math.ceil((10 - spiceHave) / RETAIL_MIN) * RETAIL_MIN, store: true })
@@ -3148,21 +3088,13 @@ function feedHouseholds(
     }
     const fires = heated.get(head) ?? 0
     const bag = diet(head)
-    if (fires > 0) {
-      const takeWood = burnsWood && (bag.wood ? month === 1 : birthday)
-      const takeCoal = !burnsWood && (coalMakers.has(head) ? month === 0 : birthday)
-      if (takeWood || takeCoal) {
-        const good: Good = takeWood ? "wood" : "coal"
-        const tons = fires * (takeWood ? woodYear : woodYear / 4)
-        eat(head, good, Math.round(tons * TON))
-      }
-    }
+    if (fires > 0 && (bag.wood ? month === 1 : birthday)) eat(head, "wood", Math.round(fires * woodYear * TON))
     const scale = census.scale[head] ?? 0
     if (scale <= 0) continue
-    const grain = Math.round(scale * 10)
-    const gardenNeed = Math.round(scale * 30)
-    const fruitPrice = offerPrice("fruit", prices, fee)
-    const vegPrice = offerPrice("vegetables", prices, fee)
+    const grain = Math.round(scale * 20)
+    const gardenNeed = Math.round(scale * 20)
+    const fruitPrice = offerPrice("fruit", prices)
+    const vegPrice = offerPrice("vegetables", prices)
     const fruitChance = bag.fruit && !bag.veg ? 0.75 : bag.veg && !bag.fruit ? 0.25 : 0.5
     const roll = mulberry32(hashSeed(`${seed}:garden:${head}:${year}`))()
     const garden: Good = fruitPrice > vegPrice * 10 ? "vegetables" : vegPrice > fruitPrice * 10 ? "fruit" : roll < fruitChance ? "fruit" : "vegetables"
@@ -3170,7 +3102,7 @@ function feedHouseholds(
     const retry = starvationOn && starving[head] === 1
     const due = (good: Good) => retry || month === (bag.produced.has(good) ? HARVEST_MONTH[good] : birth)
     if (due("grain")) eat(head, "grain", grain, true)
-    if (due(garden)) {
+    if (!farmHeads.has(head) && due(garden)) {
       const choice = bag.produced.has(garden) || canFeed(head, garden, gardenNeed) ? garden : other
       eat(head, choice, gardenNeed, true)
     }
@@ -3196,6 +3128,7 @@ function feedHouseholds(
     const bag = diets.get(homeHead(headOf, row.owner))
     for (const good of DIET) {
       if (bag?.produced.has(good) || bag?.keep.has(good)) continue
+      if (good === "grain" && fuelGrain(row.structureId) > 0) continue
       row.store[good] = 0
     }
   }
@@ -3213,12 +3146,11 @@ function feedPostGrain(
   prices: Record<Good, number>,
   targets: Map<number, Record<Good, number>>,
   marketIds: number[],
-  fee: number,
   tons = 1,
 ) {
   const want = tons * TON
-  const grain = want - takeOwned(farms, stock, stockOwner, post.owner, "grain", want)
-  if (grain > 0) buyGoods(farms, stock, stockOwner, stockAsk, wealth, post.owner, "grain", grain, prices, targets, marketIds, fee, buyerDeal(farms, post.owner))
+  const grain = want - takeOwned(farms, stock, stockOwner, post.owner, "grain", want, true)
+  if (grain > 0) buyGoods(farms, stock, stockOwner, stockAsk, wealth, post.owner, "grain", grain, prices, targets, marketIds, buyerDeal(farms, post.owner))
 }
 
 const BEER_LOT = 60
@@ -3240,7 +3172,7 @@ function buyBirthdayBeer(
     .sort((a, b) => a.structureId - b.structureId)
   for (const head of census.birthHeads[month] ?? []) {
     if (people.alive[head] === 0 || homeHead(census.headOf, head) !== head) continue
-    const price = offerPrice("beer", prices, 0)
+    const price = offerPrice("beer", prices)
     const list = census.members.get(head) ?? [head]
     let income = 0
     let purse = 0
@@ -3279,13 +3211,11 @@ function feedBrewerBarrels(
   prices: Record<Good, number>,
   targets: Map<number, Record<Good, number>>,
   marketIds: number[],
-  posts: Holding[],
   year: number,
   month: number,
   seed: string,
   closedShops: ReadonlySet<number>,
 ) {
-  const fee = posts.length > 0 ? feeFor(posts[0]) : 0
   for (const structure of structures) {
     if (structure.kind !== "workshop" || structure.pending || structure.removing || closedShops.has(structure.id)) continue
     const row = farms.rows.find((item) => item.structureId === structure.id)
@@ -3297,7 +3227,7 @@ function feedBrewerBarrels(
       row.store.barrels = held - taken
     }
     if ((row.store.barrels ?? 0) > 0) continue
-    const bought = buyGoods(farms, stock, stockOwner, stockAsk, wealth, holding.owner, "barrels", TON, prices, targets, marketIds, fee, buyerDeal(farms, holding.owner), "ton", true)
+    const bought = buyGoods(farms, stock, stockOwner, stockAsk, wealth, holding.owner, "barrels", TON, prices, targets, marketIds, buyerDeal(farms, holding.owner), "ton", true)
     if (bought.taken > 0) row.store.barrels = (row.store.barrels ?? 0) + bought.taken
   }
 }
@@ -3314,12 +3244,10 @@ function feedTraderLivestock(
   prices: Record<Good, number>,
   targets: Map<number, Record<Good, number>>,
   marketIds: number[],
-  posts: Holding[],
   year: number,
   month: number,
   seed: string,
 ) {
-  const fee = posts.length > 0 ? feeFor(posts[0]) : 0
   const keep = 3 * TON
   for (const structure of structures) {
     if ((structure.kind !== "trading-post" && structure.kind !== "caravan-house") || structure.pending || structure.removing) continue
@@ -3336,7 +3264,7 @@ function feedTraderLivestock(
         row.store.livestock = (row.store.livestock ?? 0) + own
         continue
       }
-      const bought = buyGoods(farms, stock, stockOwner, stockAsk, wealth, holding.owner, "livestock", TON, prices, targets, marketIds, fee, buyerDeal(farms, holding.owner), "ton")
+      const bought = buyGoods(farms, stock, stockOwner, stockAsk, wealth, holding.owner, "livestock", TON, prices, targets, marketIds, buyerDeal(farms, holding.owner), "ton")
       if (bought.taken <= 0) break
       row.store.livestock = (row.store.livestock ?? 0) + bought.taken
     }
@@ -3365,7 +3293,6 @@ function feedCaravanBarrels(
   prices: Record<Good, number>,
   targets: Map<number, Record<Good, number>>,
   marketIds: number[],
-  fee: number,
   year: number,
   month: number,
   seed: string,
@@ -3378,7 +3305,7 @@ function feedCaravanBarrels(
     row.store.barrels = held - taken
   }
   if ((row.store.barrels ?? 0) > 0) return
-  const bought = buyGoods(farms, stock, stockOwner, stockAsk, wealth, post.owner, "barrels", TON, prices, targets, marketIds, fee, buyerDeal(farms, post.owner), "ton")
+  const bought = buyGoods(farms, stock, stockOwner, stockAsk, wealth, post.owner, "barrels", TON, prices, targets, marketIds, buyerDeal(farms, post.owner), "ton")
   if (bought.taken > 0) row.store.barrels = (row.store.barrels ?? 0) + bought.taken
 }
 
@@ -3386,10 +3313,10 @@ function feedCaravanBarrels(
 function feedPost(post: Holding, farms: Farms, stock: Record<Good, number>, stockOwner: Partial<Record<Good, number>>, prices: Record<Good, number>, year: number, seed: string, chance: number, wagon: boolean) {
   const rng = mulberry32(hashSeed(`${seed}:supply:${post.structureId}:${year}`))
   const score = walkScores.get(post.owner) ?? 0
-  const leather = pricedChance("leather", chance, offerPrice("leather", prices, 0), score, 0.1, PURCHASE_SHARE.leather ?? 0)
-  const tools = pricedChance("steel-tools", chance, offerPrice("steel-tools", prices, 0), score, 0.1, PURCHASE_SHARE["steel-tools"] ?? 0)
+  const leather = pricedChance("leather", chance, offerPrice("leather", prices), score, 0.1, PURCHASE_SHARE.leather ?? 0)
+  const tools = pricedChance("iron-tools", chance, offerPrice("iron-tools", prices), score, 0.1, PURCHASE_SHARE["iron-tools"] ?? 0)
   if (rng() < leather) takeOwned(farms, stock, stockOwner, post.owner, "leather", 10)
-  if (rng() < tools) takeOwned(farms, stock, stockOwner, post.owner, "steel-tools", 10)
+  if (rng() < tools) takeOwned(farms, stock, stockOwner, post.owner, "iron-tools", 10)
   if (wagon) takeOwned(farms, stock, stockOwner, post.owner, "wagon-parts", 10)
 }
 
@@ -3405,14 +3332,13 @@ function buyNeed(
   prices: Record<Good, number>,
   targets: Map<number, Record<Good, number>>,
   marketIds: number[],
-  fee: number,
   deal: Deal,
   prefer?: "input" | "supply",
   ledger = false,
 ) {
   const owned = takeOwned(farms, stock, stockOwner, head, good, hundredths)
   const rest = hundredths - owned
-  if (rest > 0) buyGoods(farms, stock, stockOwner, stockAsk, wealth, head, good, rest, prices, targets, marketIds, fee, deal, prefer, ledger)
+  if (rest > 0) buyGoods(farms, stock, stockOwner, stockAsk, wealth, head, good, rest, prices, targets, marketIds, deal, prefer, ledger)
 }
 
 function takeOwned(
@@ -3422,11 +3348,13 @@ function takeOwned(
   owner: number,
   good: Good,
   hundredths: number,
+  holdFuel = false,
 ): number {
   let left = hundredths
   for (const row of farms.rows) {
     if (left <= 0) break
     if (row.owner !== owner) continue
+    if (holdFuel && good === "grain" && fuelGrain(row.structureId) > 0) continue
     const taken = Math.min(row.store[good] ?? 0, left)
     row.store[good] = (row.store[good] ?? 0) - taken
     left -= taken
@@ -3486,7 +3414,11 @@ function dryFruit(
 
 function barnHeld(farms: Farms, owner: number, good: Good): number {
   let held = 0
-  for (const row of farms.rows) if (row.owner === owner) held += row.store[good] ?? 0
+  for (const row of farms.rows) {
+    if (row.owner !== owner) continue
+    if (good === "grain" && fuelGrain(row.structureId) > 0) continue
+    held += row.store[good] ?? 0
+  }
   return held
 }
 
@@ -3712,7 +3644,7 @@ function proteinForSale(
 /** Two years of operating supplies, plus 0.1 t of the tools and fiber each farm or workshop keeps. Household fuel, food, and clothing are not stocked here. */
 /** Recipe inputs a producer is keeping one batch of. Set by stockTargets. */
 let inputNeeds = new Map<number, Set<Good>>()
-const SUPPLY_GOODS = new Set<Good>(["steel-tools", "fiber", "leather", "textiles", "salt", "wagon-parts"])
+const SUPPLY_GOODS = new Set<Good>(["iron-tools", "fiber", "leather", "textiles", "salt", "wagon-parts"])
 
 function produces(farms: Farms, buyer: number): boolean {
   return farms.rows.some((row) => row.owner === buyer && (routes.farmIds.has(row.structureId) || routes.workshopIds.has(row.structureId)))
@@ -3735,10 +3667,10 @@ function stockTargets(
   const markets = new Map<number, number>()
   const posts = new Map<number, number>()
   const caravans = new Map<number, number>()
-  const kept = new Map<number, { tools: number; leather: number; textiles: number; salt: number }>()
+  const kept = new Map<number, { tools: number; leather: number; textiles: number; salt: number; parts: number }>()
   const inputHold = new Map<number, Record<Good, number>>()
   const hold = (owner: number) => {
-    const bag = kept.get(owner) ?? { tools: 0, leather: 0, textiles: 0, salt: 0 }
+    const bag = kept.get(owner) ?? { tools: 0, leather: 0, textiles: 0, salt: 0, parts: 0 }
     kept.set(owner, bag)
     return bag
   }
@@ -3760,14 +3692,14 @@ function stockTargets(
       shops.set(row.owner, (shops.get(row.owner) ?? 0) + 1)
       const extra = inputHold.get(row.owner) ?? emptyGoods()
       const store = farms.rows.find((item) => item.structureId === structure.id)?.store
-      holdShopInputs(extra, specialty, store)
+      holdShopInputs(extra, specialty, store, _prices)
       inputHold.set(row.owner, extra)
     }
     if (structure.kind === "farmstead") {
       const bag = hold(row.owner)
       bag.tools += 1
       bag.leather += 1
-      bag.textiles += 1
+      bag.parts += 1
     }
   }
   const targets = new Map<number, Record<Good, number>>()
@@ -3778,13 +3710,14 @@ function stockTargets(
     const caravanCount = caravans.get(owner) ?? 0
     tons.leather += marketCount * 0.05 + postCount * 0.005 + caravanCount * 0.01
     tons.textiles += marketCount * 0.05
-    tons["steel-tools"] += marketCount * 0.025 + postCount * 0.005 + caravanCount * 0.01
+    tons["iron-tools"] += marketCount * 0.025 + postCount * 0.005 + caravanCount * 0.01
     tons["wagon-parts"] += caravanCount * 0.1
     const hundredths = emptyGoods()
     for (const good of GOODS) hundredths[good] = Math.ceil(tons[good] * STOCK_YEARS * TON - 1e-6)
     const pile = kept.get(owner)
     if (pile) {
-      hundredths["steel-tools"] += pile.tools * 10
+      hundredths["iron-tools"] += pile.tools * 10
+      hundredths["iron-parts"] += pile.parts * 10
       hundredths.leather += pile.leather * 10
       hundredths.textiles += pile.textiles * 10
       hundredths.salt += pile.salt * 10
@@ -3826,7 +3759,7 @@ function sellPrice(unit: number): number {
 }
 
 /** What a local buyer pays. The post's bid and ask are separate, and the town price can sit outside them. */
-function offerPrice(good: Good, prices: Record<Good, number>, _fee: number): number {
+function offerPrice(good: Good, prices: Record<Good, number>): number {
   return clampPrice(prices[good] ?? PRICE_FLOOR)
 }
 
@@ -3908,14 +3841,13 @@ function buyBuild(
   hundredths: number,
   prices: Record<Good, number>,
   targets: Map<number, Record<Good, number>>,
-  fee: number,
   roundImport: boolean,
   buyerSite = -1,
 ): { taken: number; spent: number } {
   const left = hundredths
   if (left <= 0) return { taken: 0, spent: 0 }
   const local = good === "lumber" || good === "wood" ? WHOLESALE_MIN : RETAIL_MIN
-  const unit = offerPrice(good, prices, fee)
+  const unit = offerPrice(good, prices)
   const budget = new Map<number, number>()
   const sellers = farms.rows
     .filter((row) => {
@@ -3993,11 +3925,10 @@ function takeState(
   hundredths: number,
   prices: Record<Good, number>,
   targets: Map<number, Record<Good, number>>,
-  fee: number,
 ): number {
-  const bought = buyBuild(farms, stock, stockOwner, stockAsk, wealth, -1, good, hundredths, prices, targets, fee, true)
+  const bought = buyBuild(farms, stock, stockOwner, stockAsk, wealth, -1, good, hundredths, prices, targets, true)
   if (bought.taken <= 0) return 0
-  const unit = bought.spent > 0 ? (bought.spent * TON) / bought.taken : offerPrice(good, prices, fee)
+  const unit = bought.spent > 0 ? (bought.spent * TON) / bought.taken : offerPrice(good, prices)
   rememberCost(row, good, bought.taken, unit)
   row.store[good] = (row.store[good] ?? 0) + bought.taken
   return bought.taken
@@ -4124,12 +4055,11 @@ function seasonalForSale(
   good: Good,
   buyer: number,
   hundredths: number,
-  fee: number,
 ): boolean {
   if (SHELF_MONTH[good] === undefined) return false
   const need = coverLots(hundredths, RETAIL_MIN)
   if (need < RETAIL_MIN) return false
-  const unit = offerPrice(good, prices, fee)
+  const unit = offerPrice(good, prices)
   for (const id of routes.marketIds) {
     const shop = farms.rows.find((row) => row.structureId === id)
     if (!shop || shop.owner === buyer || wealth.length <= shop.owner) continue
@@ -4273,10 +4203,8 @@ function fillShelves(
   wealth: Int32Array,
   prices: Record<Good, number>,
   targets: Map<number, Record<Good, number>>,
-  posts: Holding[],
   _month: number,
 ) {
-  const fee = posts.length > 0 ? feeFor(posts[0]) : 0
   const shelves: { id: number; targetOf: (good: Good) => number }[] = [
     ...routes.marketIds.map((id) => ({ id, targetOf: (good: Good) => SHELF_TARGET[good] ?? 0 })),
     ...routes.shopIds.map((id) => ({
@@ -4303,7 +4231,7 @@ function fillShelves(
       if (pile.need <= 0) continue
       const atHalf = pile.shelf * 2 <= target
       if (!atHalf && (target < 2 * TON || pile.need < TON)) continue
-      const unit = offerPrice(good, prices, fee)
+      const unit = offerPrice(good, prices)
       const before = shop.store[good] ?? 0
       const draws = marketDraws(farms, stock, stockOwner, stockAsk, wealth, shop, good, prices, targets, unit, routes.kindOf.get(shelf.id) === "market")
       drawSources(wealth, shop.owner, routes.kindOf.get(shelf.id) === "shop" ? draws.filter((draw) => shopLinked(shelf.id, draw.id, good)) : draws, coverLots(pile.need, TON), false, true, good)
@@ -4401,7 +4329,6 @@ function buyGoods(
   prices: Record<Good, number>,
   targets: Map<number, Record<Good, number>>,
   _marketIds: number[],
-  fee: number,
   deal: Deal,
   prefer?: "input" | "supply" | "ton",
   ledger = false,
@@ -4409,7 +4336,7 @@ function buyGoods(
   let left = hundredths
   let spent = 0
   if (left <= 0 || wealth.length <= buyer) return { taken: 0, spent: 0 }
-  const unit = offerPrice(good, prices, fee)
+  const unit = offerPrice(good, prices)
   const share = PURCHASE_SHARE[good]
   if (share && deal === "retail" && walkScores.size > 0) {
     const bill = Math.round((sellPrice(unit) * left) / TON)
@@ -4694,11 +4621,9 @@ function settleHouseholdNeeds(
   wealth: Int32Array,
   prices: Record<Good, number>,
   targets: Map<number, Record<Good, number>>,
-  posts: Holding[],
   needs: readonly HouseholdNeed[],
   funders: ReadonlyMap<number, readonly number[]> = new Map(),
 ): Set<number> {
-  const fee = posts.length > 0 ? feeFor(posts[0]) : 0
   const short = new Set<number>()
   const pantry = (owner: number) => {
     const rows = farms.rows.filter((row) => row.owner === owner).sort((a, b) => a.structureId - b.structureId)
@@ -4726,7 +4651,7 @@ function settleHouseholdNeeds(
       for (const had of snapshot) budget += Math.max(0, had)
       pullOnto(wealth, need.head, ids, budget)
     }
-    const bought = buyGoods(farms, stock, stockOwner, stockAsk, wealth, need.head, need.good, left, prices, targets, [], fee, "retail")
+    const bought = buyGoods(farms, stock, stockOwner, stockAsk, wealth, need.head, need.good, left, prices, targets, [], "retail")
     if (bought.taken <= 0 && left > 0 && retailOffered.has(need.good)) {
       let shelf = 0
       for (const row of farms.rows) {
@@ -4757,11 +4682,9 @@ function restock(
   prices: Record<Good, number>,
   targets: Map<number, Record<Good, number>>,
   marketIds: number[],
-  posts: Holding[],
   proteinOrders: Map<number, Good[]> = new Map(),
   headOf?: Int32Array,
 ) {
-  const fee = posts.length > 0 ? feeFor(posts[0]) : 0
   const deliver = (owner: number, good: Good, hundredths: number): number => {
     const barn = farms.rows.filter((row) => row.owner === owner && !marketIds.includes(row.structureId)).sort((a, b) => a.structureId - b.structureId)[0]
       ?? farms.rows.filter((row) => row.owner === owner).sort((a, b) => a.structureId - b.structureId)[0]
@@ -4770,7 +4693,7 @@ function restock(
     const deal = dealFor(barn.structureId)
     const want = hundredths > 0 && hundredths < RETAIL_MIN ? RETAIL_MIN : hundredths
     const prefer = inputNeeds.get(owner)?.has(good) ? "input" : produces(farms, owner) && SUPPLY_GOODS.has(good) ? "supply" : undefined
-    const bought = buyGoods(farms, stock, stockOwner, stockAsk, wealth, owner, good, want, prices, targets, marketIds, fee, deal, prefer, routes.workshopIds.has(barn.structureId) || (inputNeeds.get(owner)?.has(good) ?? false))
+    const bought = buyGoods(farms, stock, stockOwner, stockAsk, wealth, owner, good, want, prices, targets, marketIds, deal, prefer, routes.workshopIds.has(barn.structureId) || (inputNeeds.get(owner)?.has(good) ?? false))
     if (bought.taken <= 0) return 0
     if (marketIds.includes(barn.structureId)) rememberCost(barn, good, bought.taken, (bought.spent * TON) / bought.taken)
     barn.store[good] = (barn.store[good] ?? 0) + bought.taken
@@ -4823,8 +4746,8 @@ function affordable(purse: number, pricePerTon: number, want: number): number {
   return count
 }
 
-/** Lumber, steel parts, tools, and leather in an office pantry. A site that draws these is not buying from the town. */
-const OFFICE_RESERVE: readonly Good[] = ["lumber", "steel-parts", "steel-tools", "leather"]
+/** Lumber, iron parts, tools, and leather in an office pantry. A site that draws these is not buying from the town. */
+const OFFICE_RESERVE: readonly Good[] = ["lumber", "iron-parts", "iron-tools", "leather"]
 
 function addBuildUse(use: Record<Good, number>, needs: readonly { good: Good; hundredths: number; structureId?: number }[], farms?: Farms) {
   const office = emptyGoods()
@@ -4849,6 +4772,32 @@ function addBuildUse(use: Record<Good, number>, needs: readonly { good: Good; hu
   }
 }
 
+/** Food portions of people whose household head owns a farmstead. They buy no fruit or vegetables. */
+function farmPortion(
+  structures: readonly Structure[],
+  people: People,
+  ownedIds: Set<number>,
+  headOf: Int32Array,
+  farms: Farms,
+): number {
+  const ownerOf = new Map<number, number>()
+  for (const row of farms.rows) ownerOf.set(row.structureId, row.owner)
+  const heads = new Set<number>()
+  for (const structure of structures) {
+    if (structure.kind !== "farmstead" || structure.pending || structure.removing || !ownedIds.has(structure.id)) continue
+    const owner = ownerOf.get(structure.id) ?? -1
+    if (owner < 0) continue
+    heads.add(homeHead(headOf, owner))
+  }
+  let scale = 0
+  for (let id = 0; id < people.age.length; id++) {
+    if (people.alive[id] === 0 || !heads.has(homeHead(headOf, id))) continue
+    const age = people.age[id] ?? 0
+    scale += age <= 5 ? 0.5 : age <= 12 ? 0.75 : 1
+  }
+  return scale
+}
+
 function monthlyUse(
   structures: readonly Structure[],
   people: People | null,
@@ -4867,9 +4816,9 @@ function monthlyUse(
   let caravanWagons = 0
   let caravanBarrels = 0
   let traderHerds = 0
-  let farmSteel = 0
+  let farmIron = 0
   let farmLeather = 0
-  let farmTextiles = 0
+  let farmParts = 0
   for (const structure of structures) {
     if (!ownedIds.has(structure.id)) continue
     if (context ? heatsHouse(structure, context.farms) : isHouse(structure) && structure.kind !== "workshop" && structure.kind !== "sawpit") fuel += 1
@@ -4877,25 +4826,23 @@ function monthlyUse(
     if (!structure.pending && !structure.removing && (structure.kind === "trading-post" || structure.kind === "caravan-house")) traderHerds += 1
     if (structure.kind === "caravan-house" && context?.caravanStaff?.has(structure.id)) {
       const staff = context.caravanStaff.get(structure.id) ?? 0
-      caravanGrain += 5 + staff
+      caravanGrain += 4
       caravanLeather += 0.01
       caravanTools += 0.01
       caravanWagons += 0.1
       caravanBarrels += 0.05
     }
     const scale = dryFarmScale(structure, terrain, feature)
-    farmSteel += FARM_STEEL_PER_THOUSAND * scale
+    farmIron += FARM_IRON_PER_THOUSAND * scale
     farmLeather += FARM_LEATHER_PER_THOUSAND * scale
-    farmTextiles += FARM_TEXTILE_PER_THOUSAND * scale
+    farmParts += FARM_PARTS_PER_THOUSAND * scale
   }
   const woodMonth = low < 4 ? 4 : 2
-  const asking = context ? marketSale(context.farms, fuelMarkets(structures)) : {}
-  if (!context || preferWood(context.prices, asking)) use.wood += fuel * woodMonth
-  else use.coal += fuel * (woodMonth / 4)
-  use.grain += (posts * 3) / 12 + caravanGrain / 12
+  use.wood += fuel * woodMonth
+  use.grain += (posts * 3) / 12 + caravanGrain / 12 + HAUL_GRAIN * (context?.haulTons ?? 0)
   use.leather += (posts * 0.005 + caravanLeather) / 12 + farmLeather / 12
-  use.textiles += farmTextiles / 12
-  use["steel-tools"] += (posts * 0.005 + caravanTools) / 12 + farmSteel / 12
+  use["iron-tools"] += (posts * 0.005 + caravanTools) / 12 + farmIron / 12
+  use["iron-parts"] += farmParts / 12
   use["wagon-parts"] += caravanWagons / 12
   use.barrels += caravanBarrels / 12
   use.livestock += (traderHerds * 0.15) / 12
@@ -4903,12 +4850,15 @@ function monthlyUse(
   if (!people) return use
   if (context?.census) {
     const census = context.census
-    use.grain += (census.portionSum * 0.1) / 12
-    use.fruit += (census.portionSum * 0.15) / 12
-    use.vegetables += (census.portionSum * 0.15) / 12
+    use.grain += (census.portionSum * 0.2) / 12
+    const garden = people && context.headOf
+      ? Math.max(0, census.portionSum - farmPortion(structures, people, ownedIds, context.headOf, context.farms))
+      : census.portionSum
+    use.fruit += (garden * 0.1) / 12
+    use.vegetables += (garden * 0.1) / 12
     for (const good of GOODS) use[good] += census.protein[good] ?? 0
     use.clothing += census.clothYear / 12
-    use.leather += census.leatherYear / 12
+    use.shoes += census.shoeYear / 12
     use.spices += census.spiceYear / 12
     use.salt += census.saltYear / 12
     use.beer += census.beerYear / 12
@@ -4938,24 +4888,24 @@ function monthlyUse(
     const pick = orders.get(homeHead(headOf, id))?.[0]
     if (pick) use[pick] += (portion * proteinTons(pick)) / 12
   }
-  use.grain += (scale * 0.1) / 12
-  use.fruit += (scale * 0.15) / 12
-  use.vegetables += (scale * 0.15) / 12
+  use.grain += (scale * 0.2) / 12
+  use.fruit += (scale * 0.1) / 12
+  use.vegetables += (scale * 0.1) / 12
   if (!orders || !headOf) {
     use.fish += (scale * 0.1) / 36
     use.meat += (scale * 0.1) / 36
     use.dairy += (scale * 0.4) / 36
   }
   let clothYear = 0
-  let leatherYear = 0
+  let shoeYear = 0
   for (const [head, ages] of wearAges) {
     const standing = context?.rank?.get(head) ?? "poor"
     const wear = wearChances(ages, CLOTH_CHANCE[standing])
     clothYear += elasticRoll(wear.cloth, demandElasticity("clothing")).comfort * 0.1
-    leatherYear += elasticRoll(wear.leather, demandElasticity("leather")).comfort * 0.1
+    shoeYear += elasticRoll(wear.shoes, demandElasticity("shoes")).comfort * 0.1
   }
   use.clothing += clothYear / 12
-  use.leather += leatherYear / 12
+  use.shoes += shoeYear / 12
   use.spices += spiceYear / 12
   let saltYear = 0
   for (const count of saltHomes.values()) saltYear += Math.min(1, 0.02 * count) * 0.1
@@ -5052,10 +5002,28 @@ function rollWorkshopYear(
 }
 
 /**
- * Hundredths cover can see: whole tons from a farm, workshop, or sawpit, tenths from a market or shop,
- * and whole tons of spare wood from an idle construction office. The office pantry is reserved for
- * construction. A building that burns or crafts with wood keeps that wood. A farm keeps its last ton of
- * livestock. Reserves and any remainder too small to sell stay out. `bindRoutes` must already have run.
+ * Hundredths a buyer can take from local barns. Whole tons from a farm, workshop, or sawpit.
+ * Tenths from a market or shop. The import pile stays out. Reserves stay out.
+ * A barn under its lot adds nothing. `bindRoutes` must already have run.
+ */
+function sellableLocal(farms: Farms, targets: Map<number, Record<Good, number>>, good: Good): number {
+  const budget = new Map<number, number>()
+  let sale = 0
+  const rows = farms.rows.filter((row) => lotStep(row.structureId, good, farms) > 0).sort((a, b) => a.structureId - b.structureId)
+  for (const row of rows) {
+    const step = lotStep(row.structureId, good, farms)
+    const office = routes.kindOf.get(row.structureId) === "construction-office"
+    const raw = office ? (row.store[good] ?? 0) : spareAt(farms, row, good, targets, budget)
+    if (!office) budget.set(row.owner, (budget.get(row.owner) ?? 0) - raw)
+    sale += wholeLots(raw, step)
+  }
+  return sale
+}
+
+/**
+ * Hundredths cover can see: local sellable lots, plus whole tons of the import pile.
+ * The office pantry is reserved for construction. A building that burns or crafts with wood keeps that wood.
+ * A farm keeps its last ton of livestock.
  */
 function forSaleStock(
   farms: Farms,
@@ -5063,19 +5031,7 @@ function forSaleStock(
   targets: Map<number, Record<Good, number>>,
 ): Record<Good, number> {
   const stock = emptyGoods()
-  for (const good of GOODS) {
-    const budget = new Map<number, number>()
-    let sale = wholeLots(pool[good] ?? 0, WHOLESALE_MIN)
-    const rows = farms.rows.filter((row) => lotStep(row.structureId, good, farms) > 0).sort((a, b) => a.structureId - b.structureId)
-    for (const row of rows) {
-      const step = lotStep(row.structureId, good, farms)
-      const office = routes.kindOf.get(row.structureId) === "construction-office"
-      const raw = office ? (row.store[good] ?? 0) : spareAt(farms, row, good, targets, budget)
-      if (!office) budget.set(row.owner, (budget.get(row.owner) ?? 0) - raw)
-      sale += wholeLots(raw, step)
-    }
-    stock[good] = sale
-  }
+  for (const good of GOODS) stock[good] = wholeLots(pool[good] ?? 0, WHOLESALE_MIN) + sellableLocal(farms, targets, good)
   return stock
 }
 
@@ -5092,18 +5048,6 @@ function heatsHouse(structure: Structure, farms: Farms): boolean {
   return specialty === "smokehouse"
 }
 
-/** Wood is kept when its price is a quarter of coal or less. A market ask is used when that shelf has the good. */
-function preferWood(prices: Record<Good, number>, asking: Partial<Record<Good, number>> = {}): boolean {
-  const price = (good: Good) => asking[good] ?? prices[good] ?? PRICE_FLOOR
-  return price("wood") * 4 <= price("coal")
-}
-
-function fuelMarkets(structures: readonly Structure[], owned?: ReadonlyMap<number, Holding> | ReadonlySet<number>): number[] {
-  const held = owned instanceof Map || owned instanceof Set ? owned : null
-  return structures
-    .filter((structure) => structure.kind === "market" && !structure.pending && !structure.removing && (!held || held.has(structure.id)))
-    .map((structure) => structure.id)
-}
 
 type RecipeInput = { good: Good; hundredths: number }
 type Batch = { output: Good; out: number; inputs: RecipeInput[]; cap: number }
@@ -5113,19 +5057,28 @@ const PILE = 30 * TON
 const SAW_PILE = 100 * TON
 const SAWMILL_BATCH: Batch = { output: "lumber", out: 6 * TON, inputs: [{ good: "wood", hundredths: 9 * TON }], cap: SAW_PILE }
 const PARTS_BATCH: Batch = {
-  output: "steel-parts",
+  output: "iron-parts",
   out: TON,
   inputs: [
     { good: "coal", hundredths: 2 * TON },
-    { good: "steel", hundredths: TON },
+    { good: "iron", hundredths: TON },
+  ],
+  cap: PILE,
+}
+const PARTS_WOOD: Batch = {
+  output: "iron-parts",
+  out: TON,
+  inputs: [
+    { good: "wood", hundredths: 8 * TON },
+    { good: "iron", hundredths: TON },
   ],
   cap: PILE,
 }
 const TOOLS_BATCH: Batch = {
-  output: "steel-tools",
+  output: "iron-tools",
   out: 2 * TON,
   inputs: [
-    { good: "steel-parts", hundredths: TON / 2 },
+    { good: "iron-parts", hundredths: TON / 2 },
     { good: "lumber", hundredths: TON / 2 },
   ],
   cap: PILE,
@@ -5134,10 +5087,10 @@ const FISH_BATCH: Batch = {
   output: "cured-fish",
   out: TON,
   inputs: [
-    { good: "fish", hundredths: 2 * TON },
+    { good: "fish", hundredths: 120 },
     { good: "wood", hundredths: 2 * TON },
-    { good: "salt", hundredths: 10 },
-    { good: "barrels", hundredths: 20 },
+    { good: "salt", hundredths: 15 },
+    { good: "barrels", hundredths: 10 },
   ],
   cap: PILE,
 }
@@ -5145,10 +5098,10 @@ const MEAT_BATCH: Batch = {
   output: "cured-meat",
   out: TON,
   inputs: [
-    { good: "meat", hundredths: 2 * TON },
+    { good: "meat", hundredths: 120 },
     { good: "wood", hundredths: 2 * TON },
-    { good: "salt", hundredths: 10 },
-    { good: "barrels", hundredths: 20 },
+    { good: "salt", hundredths: 15 },
+    { good: "barrels", hundredths: 10 },
   ],
   cap: PILE,
 }
@@ -5164,22 +5117,12 @@ const CHEESE_WOOD: Batch = {
   ],
   cap: CHEESE_CAP,
 }
-const CHEESE_COAL: Batch = {
-  output: "cheese",
-  out: TON,
-  inputs: [
-    { good: "dairy", hundredths: 8 * TON },
-    { good: "coal", hundredths: TON / 4 },
-    { good: "salt", hundredths: 2 },
-  ],
-  cap: CHEESE_CAP,
-}
 const BARREL_BATCH: Batch = {
   output: "barrels",
   out: TON,
   inputs: [
     { good: "wood", hundredths: 2 * TON },
-    { good: "steel-parts", hundredths: TON / 5 },
+    { good: "iron-parts", hundredths: TON / 5 },
   ],
   cap: PILE,
 }
@@ -5195,7 +5138,7 @@ const TANNER_BATCH: Batch = {
 }
 const TANNER_MONTHS = new Set([0, 4, 8])
 const CHEESE_MONTHS = new Set([2, 3, 4, 8, 9, 10])
-/** Every month. One ton of grain and two tons of wood, or half a ton of coal, make three tons of beer. */
+/** Every month. One ton of grain and two tons of wood make three tons of beer. */
 const BEER_CAP = PILE
 const BEER_WOOD: Batch = {
   output: "beer",
@@ -5206,17 +5149,12 @@ const BEER_WOOD: Batch = {
   ],
   cap: BEER_CAP,
 }
-const BEER_COAL: Batch = {
-  output: "beer",
-  out: 3 * TON,
-  inputs: [
-    { good: "grain", hundredths: TON },
-    { good: "coal", hundredths: TON / 2 },
-  ],
-  cap: BEER_CAP,
-}
-
-function holdShopInputs(extra: Record<Good, number>, specialty: ShopSpecialty | undefined, store: Record<Good, number> | undefined) {
+function holdShopInputs(
+  extra: Record<Good, number>,
+  specialty: ShopSpecialty | undefined,
+  store: Record<Good, number> | undefined,
+  prices?: Record<Good, number>,
+) {
   const held = (good: Good) => store?.[good] ?? 0
   const open = (batch: Batch) => held(batch.output) + batch.out <= batch.cap
   const add = (good: Good, hundredths: number) => {
@@ -5234,18 +5172,20 @@ function holdShopInputs(extra: Record<Good, number>, specialty: ShopSpecialty | 
   }
   if (specialty === "sawmill") addBatch(SAWMILL_BATCH)
   if (specialty === "blacksmith") {
-    addBatch(PARTS_BATCH)
+    const wood = (prices?.wood ?? PRICE_FLOOR) * 8
+    const coal = (prices?.coal ?? PRICE_FLOOR) * 2
+    addBatch(wood <= coal ? PARTS_WOOD : PARTS_BATCH)
     addBatch(TOOLS_BATCH)
   }
   if (specialty === "smokehouse") {
     const fishOpen = open(FISH_BATCH)
     const meatOpen = open(MEAT_BATCH)
-    if (fishOpen) add("fish", 2 * TON)
-    if (meatOpen) add("meat", 2 * TON)
+    if (fishOpen) add("fish", 120)
+    if (meatOpen) add("meat", 120)
     if (fishOpen || meatOpen) {
       add("wood", 2 * TON)
-      add("salt", 10)
-      add("barrels", 20)
+      add("salt", 15)
+      add("barrels", 10)
     }
   }
   if (specialty === "creamery") addBatch(CHEESE_WOOD)
@@ -5265,10 +5205,10 @@ function inputCap(specialty: ShopSpecialty | undefined, good: Good): number | nu
 
 const SHOP_BATCHES: Record<ShopSpecialty, Batch[]> = {
   sawmill: [SAWMILL_BATCH],
-  blacksmith: [PARTS_BATCH, TOOLS_BATCH],
+  blacksmith: [PARTS_BATCH, PARTS_WOOD, TOOLS_BATCH],
   smokehouse: [FISH_BATCH, MEAT_BATCH],
-  creamery: [CHEESE_WOOD, CHEESE_COAL],
-  brewer: [BEER_WOOD, BEER_COAL],
+  creamery: [CHEESE_WOOD],
+  brewer: [BEER_WOOD],
   cooper: [BARREL_BATCH],
   tanner: [TANNER_BATCH],
 }
@@ -5570,13 +5510,13 @@ function optionsFor(specialty: ShopSpecialty, month: number, producing: boolean)
   if (specialty === "sawmill") return [SAWMILL_BATCH]
   if (specialty === "blacksmith") {
     if (producing && month !== 0 && month !== 4 && month !== 8) return []
-    return [PARTS_BATCH, TOOLS_BATCH]
+    return [PARTS_BATCH, PARTS_WOOD, TOOLS_BATCH]
   }
   if (specialty === "creamery") {
     if (producing && !CHEESE_MONTHS.has(month)) return []
-    return [CHEESE_WOOD, CHEESE_COAL]
+    return [CHEESE_WOOD]
   }
-  if (specialty === "brewer") return [BEER_WOOD, BEER_COAL]
+  if (specialty === "brewer") return [BEER_WOOD]
   if (specialty === "cooper") return [BARREL_BATCH]
   if (specialty === "tanner") {
     if (producing && !TANNER_MONTHS.has(month)) return []
@@ -5585,58 +5525,178 @@ function optionsFor(specialty: ShopSpecialty, month: number, producing: boolean)
   return [FISH_BATCH, MEAT_BATCH]
 }
 
-/** January. A wooded farm turns 50 tons of spare wood into 10 tons of coal, once, when coal pays four times wood or the wood barn is full. Heating wood is left in the barn. */
-function makeCoal(
+/** Chance a farm cures its harvest. 20% at 1,200 flat prairie tiles, rising to 90% under 100. */
+function cottageChance(prairie: number): number {
+  if (prairie < 100) return 0.9
+  if (prairie <= 200) return 0.7 + (200 - prairie) / 1000
+  return Math.max(0.2, 0.2 + (1200 - prairie) / 2000)
+}
+
+/** Tenths from a market or shop shelf. A short tenth is bought whole and the spare stays in the barn. */
+function buyShelfTenths(
+  farms: Farms,
+  wealth: Int32Array,
+  buyer: number,
+  good: Good,
+  hundredths: number,
+  prices: Record<Good, number>,
+  targets: Map<number, Record<Good, number>>,
+): number {
+  let left = coverLots(hundredths, RETAIL_MIN)
+  let taken = 0
+  const unit = offerPrice(good, prices)
+  const shops = farms.rows.filter((row) => sellsRetail(row.structureId) && row.owner >= 0 && row.owner !== buyer).sort((a, b) => a.structureId - b.structureId)
+  for (const shop of shops) {
+    if (left < RETAIL_MIN) break
+    const price = sellPrice(shop.cost?.[good] ?? unit)
+    const qty = buyLot(wealth, buyer, price, sellable(farms, shop, good, targets), left, RETAIL_MIN)
+    if (qty < RETAIL_MIN) continue
+    payFor(wealth, buyer, shop.owner, price, qty)
+    shop.store[good] = (shop.store[good] ?? 0) - qty
+    left -= qty
+    taken += qty
+  }
+  return taken
+}
+
+/** Women and girls aged 10 or older in the owner's household. An adult woman is 18 or older. */
+function spinHands(people: People, census: Census, owner: number): { adult: boolean; extra: number } {
+  const members = census.members.get(homeHead(census.headOf, owner)) ?? []
+  let adult = false
+  let hands = 0
+  for (const id of members) {
+    if (people.alive[id] === 0 || people.sex[id] !== Sex.Female) continue
+    const age = people.age[id] ?? 0
+    if (age >= 10) hands += 1
+    if (age >= 18) adult = true
+  }
+  return { adult, extra: Math.max(0, hands - 1) }
+}
+
+/** January. Half the cottage chance, plus 10 points for each woman or girl of 10 or older beyond the first. One adult woman is required. A hit turns 0.1 t of raw fiber into 0.1 t of spun thread. */
+function spinThread(
   farms: Farms,
   structures: readonly Structure[],
   owned: Map<number, Holding>,
-  feature: Uint8Array,
-  month: number,
-  woodKeep: Map<number, number>,
+  people: People,
+  census: Census,
+  wealth: Int32Array,
   prices: Record<Good, number>,
-): Set<number> {
-  const made = new Set<number>()
-  if (month !== 0) return made
-  const woodIn = 50 * TON
-  const coalPays = (prices.coal ?? PRICE_FLOOR) >= (prices.wood ?? PRICE_FLOOR) * 4
-  for (const structure of [...structures].sort((a, b) => a.id - b.id)) {
-    if (structure.kind !== "farmstead" || structure.pending || structure.removing || structure.tiles.length === 0) continue
-    const holding = owned.get(structure.id)
-    const row = farms.rows.find((item) => item.structureId === structure.id)
-    if (!holding || !row) continue
-    const woodFull = (row.store.wood ?? 0) >= (FARM_STORE_CAP.wood ?? Number.POSITIVE_INFINITY)
-    if (!coalPays && !woodFull) continue
-    let woods = 0
-    for (const tile of structure.tiles) {
-      const kind = feature[tile]
-      if (kind === Feature.Forest || kind === Feature.Woodland) woods += 1
-    }
-    if (woods / structure.tiles.length < 0.25) continue
-    if ((row.store.wood ?? 0) < woodIn) continue
-    if (barnHeld(farms, row.owner, "wood") - woodIn < (woodKeep.get(row.owner) ?? 0)) continue
-    const coalRoom = Math.max(0, (FARM_STORE_CAP.coal ?? 0) - (row.store.coal ?? 0))
-    if (coalRoom < 10 * TON) continue
-    row.store.wood -= woodIn
-    row.store.coal += 10 * TON
-    made.add(row.owner)
+  targets: Map<number, Record<Good, number>>,
+  seed: string,
+  year: number,
+  month: number,
+) {
+  if (month !== 0) return
+  const lot = 10
+  const unit = offerPrice("fiber", prices)
+  const byOwner = new Map<number, FarmRecord[]>()
+  const byId = new Map<number, FarmRecord>()
+  for (const row of farms.rows) {
+    if (!routes.farmIds.has(row.structureId) || row.owner < 0) continue
+    byId.set(row.structureId, row)
+    const list = byOwner.get(row.owner)
+    if (list) list.push(row)
+    else byOwner.set(row.owner, [row])
   }
-  return made
+  const budget = new Map<number, number>()
+  const offers: FarmRecord[] = []
+  for (const row of [...byId.values()].sort((a, b) => a.structureId - b.structureId)) {
+    if (wholeLots(spareAt(farms, row, "fiber", targets, budget), lot) >= lot) offers.push(row)
+  }
+  for (const structure of [...structures].sort((a, b) => a.id - b.id)) {
+    if (structure.kind !== "farmstead" || structure.pending || structure.removing) continue
+    const holding = owned.get(structure.id)
+    const row = byId.get(structure.id)
+    if (!holding || holding.owner < 0 || !row) continue
+    const hands = spinHands(people, census, holding.owner)
+    if (!hands.adult) continue
+    const chance = Math.min(1, cottageChance(row.prairie ?? 0) * 0.5 + 0.1 * hands.extra)
+    if (mulberry32(hashSeed(`${seed}:spin:${structure.id}:${year}`))() >= chance) continue
+    let have = row.store.fiber ?? 0
+    for (const barn of byOwner.get(holding.owner) ?? []) {
+      if (have >= lot || barn.structureId === row.structureId) continue
+      const take = Math.min(barn.store.fiber ?? 0, lot - have)
+      barn.store.fiber = (barn.store.fiber ?? 0) - take
+      have += take
+    }
+    const gathered = have
+    if (have < lot) {
+      for (const seller of offers) {
+        if (seller.structureId === row.structureId || seller.owner === holding.owner) continue
+        const remain = budget.get(seller.owner) ?? 0
+        if (wholeLots(Math.min(seller.store.fiber ?? 0, remain), lot) < lot) continue
+        if (holding.owner >= wealth.length || affordable(wealth[holding.owner] ?? 0, unit, lot) < lot) continue
+        payFor(wealth, holding.owner, seller.owner, unit, lot)
+        seller.store.fiber = (seller.store.fiber ?? 0) - lot
+        budget.set(seller.owner, remain - lot)
+        have += lot
+        break
+      }
+    }
+    row.store.fiber = have
+    if (have < lot) continue
+    row.store.fiber = have - lot
+    row.store["spun-thread"] = (row.store["spun-thread"] ?? 0) + lot
+    if (gathered >= lot && budget.has(holding.owner)) budget.set(holding.owner, Math.max(0, (budget.get(holding.owner) ?? 0) - lot))
+  }
 }
 
-/** June. A vegetable farm turns 5 t of vegetables, 0.01 t of textiles, and 2 t of wood into 0.5 t of spices. */
+/** April cures fish, May makes cheese, and November cures meat, after that harvest is in the barn. Salt and barrels can be bought. Wood and the harvest cannot. */
+function cottageCraft(
+  farms: Farms,
+  structures: readonly Structure[],
+  owned: Map<number, Holding>,
+  wealth: Int32Array,
+  prices: Record<Good, number>,
+  targets: Map<number, Record<Good, number>>,
+  seed: string,
+  year: number,
+  month: number,
+) {
+  const batch = month === 3 ? FISH_BATCH : month === 4 ? CHEESE_WOOD : month === 10 ? MEAT_BATCH : null
+  if (!batch) return
+  const bought = new Set<Good>(["salt", "barrels"])
+  for (const structure of [...structures].sort((a, b) => a.id - b.id)) {
+    if (structure.kind !== "farmstead" || structure.pending || structure.removing) continue
+    const holding = owned.get(structure.id)
+    const row = farms.rows.find((item) => item.structureId === structure.id)
+    if (!holding || holding.owner < 0 || !row) continue
+    const held = (good: Good) => row.store[good] ?? 0
+    if (batch.inputs.some((input) => !bought.has(input.good) && held(input.good) < input.hundredths)) continue
+    if (mulberry32(hashSeed(`${seed}:cottage:${structure.id}:${year}:${month}`))() >= cottageChance(row.prairie ?? 0)) continue
+    for (const input of batch.inputs) {
+      if (!bought.has(input.good)) continue
+      let have = held(input.good)
+      for (const barn of farms.rows) {
+        if (have >= input.hundredths || barn.structureId === row.structureId || barn.owner !== holding.owner) continue
+        const take = Math.min(barn.store[input.good] ?? 0, input.hundredths - have)
+        barn.store[input.good] = (barn.store[input.good] ?? 0) - take
+        have += take
+      }
+      row.store[input.good] = have
+      const short = input.hundredths - have
+      if (short <= 0) continue
+      row.store[input.good] = have + buyShelfTenths(farms, wealth, holding.owner, input.good, short, prices, targets)
+    }
+    if (batch.inputs.some((input) => held(input.good) < input.hundredths)) continue
+    for (const input of batch.inputs) row.store[input.good] = held(input.good) - input.hundredths
+    row.store[batch.output] = (row.store[batch.output] ?? 0) + batch.out
+  }
+}
+
+/** June. A vegetable farm turns 5 t of vegetables and 2 t of wood into 0.5 t of spices. */
 function makeSpices(farms: Farms, structures: readonly Structure[], owned: Map<number, Holding>, month: number) {
   if (month !== 5) return
   const vegetables = 5 * TON
-  const textiles = 1
   const wood = 2 * TON
   for (const structure of [...structures].sort((a, b) => a.id - b.id)) {
     if (structure.kind !== "farmstead" || structure.pending || structure.removing) continue
     const holding = owned.get(structure.id)
     const row = farms.rows.find((item) => item.structureId === structure.id)
-    if (!holding || !row || !row.uses.includes("vegetables")) continue
-    if ((row.store.vegetables ?? 0) < vegetables || (row.store.textiles ?? 0) < textiles || (row.store.wood ?? 0) < wood) continue
+    if (!holding || !row || (row.grainTiles ?? 0) <= 0) continue
+    if ((row.store.vegetables ?? 0) < vegetables || (row.store.wood ?? 0) < wood) continue
     row.store.vegetables -= vegetables
-    row.store.textiles -= textiles
     row.store.wood -= wood
     row.store.spices = (row.store.spices ?? 0) + 50
   }
@@ -5654,21 +5714,24 @@ function feedShops(
   prices: Record<Good, number>,
   targets: Map<number, Record<Good, number>>,
   marketIds: number[],
-  posts: Holding[],
   year: number,
   seed: string,
   closedShops: ReadonlySet<number> = new Set(),
 ) {
-  const fee = posts.length > 0 ? feeFor(posts[0]) : 0
   for (const structure of structures) {
     if ((structure.kind !== "workshop" && structure.kind !== "sawpit") || structure.pending || structure.removing || closedShops.has(structure.id)) continue
     const row = owned.get(structure.id)
     if (!row) continue
     const rng = mulberry32(hashSeed(`${seed}:shop-supply:${structure.id}:${year}`))
-    if (rng() < 0.05) buyNeed(farms, stock, stockOwner, stockAsk, wealth, row.owner, "steel-tools", 10, prices, targets, marketIds, fee, "retail", "supply")
-    const specialty = craftOf(structure, farms.rows.find((item) => item.structureId === structure.id)?.specialty)
-    if (specialty === "creamery" && rng() < 0.05) buyNeed(farms, stock, stockOwner, stockAsk, wealth, row.owner, "textiles", 10, prices, targets, marketIds, fee, "retail", "supply")
-    if (specialty === "cooper") buyNeed(farms, stock, stockOwner, stockAsk, wealth, row.owner, "fiber", 20, prices, targets, marketIds, fee, "workshop", "supply", true)
+    if (rng() < 0.05) buyNeed(farms, stock, stockOwner, stockAsk, wealth, row.owner, "iron-tools", 10, prices, targets, marketIds, "retail", "supply")
+    const barn = farms.rows.find((item) => item.structureId === structure.id)
+    const specialty = craftOf(structure, barn?.specialty)
+    if (specialty === "creamery" && barn) {
+      if (rng() < 0.02 && (barn.store.textiles ?? 0) >= 10) barn.store.textiles = (barn.store.textiles ?? 0) - 10
+      const short = 10 - (barn.store.textiles ?? 0)
+      if (short > 0) buyNeed(farms, stock, stockOwner, stockAsk, wealth, row.owner, "textiles", short, prices, targets, marketIds, "retail", "supply")
+    }
+    if (specialty === "cooper") buyNeed(farms, stock, stockOwner, stockAsk, wealth, row.owner, "fiber", 20, prices, targets, marketIds, "workshop", "supply", true)
   }
 }
 
@@ -5683,19 +5746,17 @@ function runShops(
   prices: Record<Good, number>,
   targets: Map<number, Record<Good, number>>,
   marketIds: number[],
-  posts: Holding[],
   month: number,
   marks?: Record<Good, number>,
   closedShops: ReadonlySet<number> = new Set(),
 ) {
-  const fee = posts.length > 0 ? feeFor(posts[0]) : 0
   const shops = structures.filter((structure) => (structure.kind === "workshop" || structure.kind === "sawpit") && !structure.pending && !structure.removing && !closedShops.has(structure.id)).sort((a, b) => a.id - b.id)
   for (const structure of shops) {
     const row = farms.rows.find((item) => item.structureId === structure.id)
     const specialty = craftOf(structure, row?.specialty)
     if (!row || !specialty || !owned.has(structure.id)) continue
-    const batch = chooseBatch(optionsFor(specialty, month, true), row, farms, stock, stockOwner, stockAsk, wealth, prices, targets, marketIds, fee, true, marks)
-    if (batch && applyInputs(batch.inputs, row.owner, farms, stock, stockOwner, stockAsk, wealth, prices, targets, marketIds, fee)) {
+    const batch = chooseBatch(optionsFor(specialty, month, true), row, farms, stock, stockOwner, stockAsk, wealth, prices, targets, marketIds, true, marks)
+    if (batch && applyInputs(batch.inputs, row.owner, farms, stock, stockOwner, stockAsk, wealth, prices, targets, marketIds)) {
       row.store[batch.output] = (row.store[batch.output] ?? 0) + batch.out
     }
   }
@@ -5712,21 +5773,20 @@ function chooseBatch(
   prices: Record<Good, number>,
   targets: Map<number, Record<Good, number>>,
   marketIds: number[],
-  fee: number,
   allowImport = false,
   _marks?: Record<Good, number>,
 ): Batch | null {
   let best: { batch: Batch; margin: number } | null = null
-  const quote = (good: Good) => batchQuote?.[good] ?? offerPrice(good, prices, fee)
+  const quote = (good: Good) => batchQuote?.[good] ?? offerPrice(good, prices)
   for (const batch of options) {
     if ((row.store[batch.output] ?? 0) + batch.out > batch.cap) continue
-    const priced = priceInputs(batch.inputs, row.owner, farms, stock, stockOwner, stockAsk, wealth, prices, targets, marketIds, fee, allowImport)
+    const priced = priceInputs(batch.inputs, row.owner, farms, stock, stockOwner, stockAsk, wealth, prices, targets, marketIds, allowImport)
     if (!priced) continue
     if (batch.output === "beer" && beerOverCover(row.store.beer ?? 0, batch.cap, farms, stock)) continue
     let cost = 0
     for (const input of batch.inputs) cost += Math.round((quote(input.good) * input.hundredths) / TON)
     const hurdle = Math.round((Math.round((cost * TON) / batch.out) || 0) * WORKSHOP_MARGIN)
-    const posted = offerPrice(batch.output, prices, fee)
+    const posted = offerPrice(batch.output, prices)
     if (batch.output !== "beer" && posted < hurdle) continue
     const revenue = Math.round((posted * batch.out) / TON)
     const margin = revenue - cost
@@ -5742,8 +5802,8 @@ function addShopUse(use: Record<Good, number>, structures: readonly Structure[],
     const row = context.farms.rows.find((item) => item.structureId === structure.id)
     const specialty = craftOf(structure, row?.specialty)
     if (!row || !specialty) continue
-    use["steel-tools"] += 0.005 / 12
-    if (specialty === "creamery") use.textiles += 0.005 / 12
+    use["iron-tools"] += 0.005 / 12
+    if (specialty === "creamery") use.textiles += 0.002 / 12
     if (specialty === "brewer") use.barrels += 0.05 / 12
     if (specialty === "cooper") use.fiber += 0.2 / 12
     const batch = chooseBatch(
@@ -5757,7 +5817,6 @@ function addShopUse(use: Record<Good, number>, structures: readonly Structure[],
       context.prices,
       context.targets,
       marketIds,
-      context.fee,
       true,
       context.marks,
     )
@@ -5791,10 +5850,9 @@ function purchaseLots(
   prices: Record<Good, number>,
   targets: Map<number, Record<Good, number>>,
   _marketIds: number[],
-  fee: number,
   heldRoom?: Map<number, number>,
 ): SupplyLot[] {
-  const unit = offerPrice(good, prices, fee)
+  const unit = offerPrice(good, prices)
   const budget = new Map<number, number>()
   const lots: SupplyLot[] = []
   for (const row of farms.rows) {
@@ -5852,7 +5910,6 @@ function priceInputs(
   prices: Record<Good, number>,
   targets: Map<number, Record<Good, number>>,
   marketIds: number[],
-  fee: number,
   allowImport = false,
 ): { economic: number } | null {
   if (!allowImport && wealth.length <= buyer) return null
@@ -5863,11 +5920,11 @@ function priceInputs(
     let left = input.hundredths
     const own = Math.min(ownedHeld(farms, stock, stockOwner, buyer, input.good), left)
     if (own > 0) {
-      economic += Math.round((offerPrice(input.good, prices, fee) * own) / TON)
+      economic += Math.round((offerPrice(input.good, prices) * own) / TON)
       left -= own
     }
     if (left > 0) {
-      for (const lot of purchaseLots(farms, stock, stockOwner, stockAsk, buyer, input.good, prices, targets, marketIds, fee, heldRoom)) {
+      for (const lot of purchaseLots(farms, stock, stockOwner, stockAsk, buyer, input.good, prices, targets, marketIds, heldRoom)) {
         const take = lotTake(left, lot)
         if (take < lot.min) continue
         const dollars = Math.round((lot.price * take) / TON)
@@ -5936,7 +5993,6 @@ function applyInputs(
   prices: Record<Good, number>,
   targets: Map<number, Record<Good, number>>,
   marketIds: number[],
-  fee: number,
 ): boolean {
   let budget = Math.floor((wealth[buyer] ?? 0) / 2)
   const saved = {
@@ -5971,7 +6027,7 @@ function applyInputs(
   }
   for (const input of inputs) {
     let left = input.hundredths - takeOwned(farms, stock, stockOwner, buyer, input.good, input.hundredths)
-    for (const lot of purchaseLots(farms, stock, stockOwner, stockAsk, buyer, input.good, prices, targets, marketIds, fee)) {
+    for (const lot of purchaseLots(farms, stock, stockOwner, stockAsk, buyer, input.good, prices, targets, marketIds)) {
       if (wealth.length <= buyer) continue
       const take = lotTake(left, lot)
       const dollars = Math.round((lot.price * take) / TON)
@@ -6030,20 +6086,4 @@ function emptyGoods(): Record<Good, number> {
 function dollars(value: number): string {
   const digits = Number.isInteger(value) ? 0 : 2
   return `$${value.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits })}`
-}
-
-export function cheapFee(holdings: Holdings, structures: readonly Structure[], houseFeesNow: ReadonlyMap<number, number> = new Map(), allowance = 0, supplies = 0, urbanTile = 0, year = Number.POSITIVE_INFINITY, foundedYear = 0): number | null {
-  const owned = new Map(holdings.rows.filter((row) => row.owner >= 0).map((row) => [row.structureId, row]))
-  let best: number | null = null
-  for (const structure of structures) {
-    if (structure.pending || structure.removing) continue
-    const row = owned.get(structure.id)
-    if (!row) continue
-    let fee: number | null = null
-    if (structure.kind === "trading-post") fee = postFee(allowance, supplies, urbanTile, year, foundedYear)
-    else if (structure.kind === "caravan-house" && houseFeesNow.has(structure.id)) fee = houseFeesNow.get(structure.id) ?? null
-    if (fee === null) continue
-    if (best === null || fee < best) best = fee
-  }
-  return best
 }

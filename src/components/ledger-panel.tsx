@@ -339,7 +339,7 @@ function economyRows(economy: EconomyCensus | null, living: number | null, class
     },
     {
       label: "Cost of living",
-      note: "Food, working-class clothing and leather, a year of fuel, and two urban tiles.",
+      note: "Food, working-class clothing and shoes, a year of fuel, and two urban tiles.",
       value: money(living, true),
     },
   ]
@@ -505,9 +505,9 @@ function DemandPanel({ groups, onClose }: { groups: DemandGroup[]; onClose: () =
 
 const RESOURCE_GROUPS: { name: string; goods: readonly string[] }[] = [
   { name: "Produce", goods: ["Grain", "Vegetables", "Fruit", "Meat", "Fish", "Dairy", "Livestock"] },
-  { name: "Raw Materials", goods: ["Fiber", "Hides", "Lime", "Wood", "Coal", "Salt"] },
+  { name: "Raw Materials", goods: ["Raw Fiber", "Hides", "Wax", "Lime", "Wood", "Coal", "Salt"] },
   { name: "Processed Foods", goods: ["Dried fruit", "Spices", "Cheese", "Beer", "Cured fish", "Cured meat"] },
-  { name: "Manufactured Goods", goods: ["Lumber", "Barrels", "Leather", "Textiles", "Clothing", "Steel", "Steel parts", "Steel tools", "Wagon parts"] },
+  { name: "Manufactured Goods", goods: ["Lumber", "Barrels", "Leather", "Spun Thread", "Textiles", "Clothing", "Shoes", "Iron rods", "Iron parts", "Iron tools", "Wagon parts"] },
 ]
 
 function EconomyPanel({
@@ -565,7 +565,7 @@ function EconomyPanel({
           <TabsContent value="classes">
             <RowList rows={classRows(classes)} />
             <p className="mt-3 text-xs leading-relaxed text-muted-foreground">
-              Each household pays the full cost once. Every other person adds food, clothing, and leather at three quarters of the adult rate. A higher band wins when income or wealth reaches it. Savings alone can hold the working class.
+              Each household pays the full cost once. Every other person adds food, clothing, and shoes at three quarters of the adult rate. A higher band wins when income or wealth reaches it. Savings alone can hold the working class.
             </p>
             <h3 className="mt-5 text-sm font-medium">Income Percentiles</h3>
             <p className="mt-1 text-xs leading-relaxed text-muted-foreground">Median Personal Income and 1/30th of Wealth</p>
