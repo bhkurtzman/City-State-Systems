@@ -66,7 +66,12 @@ export function teamsterIds(houses: readonly CaravanHouse[]): Set<number> {
 
 /** Dollars the purse must hold besides the land price: labor, construction goods, and one operating year. */
 export function moveInCash(prices: Partial<Record<Good, number>>, wage: number, feature: Uint8Array, tiles: readonly number[]): number {
-  return laborBill(wage, feature, tiles) + priced(prices, BUILD) + priced(prices, OPERATING)
+  return buildCash(prices, wage, feature, tiles) + priced(prices, OPERATING)
+}
+
+/** Labor and construction goods. The operating year stays out of the founding annuity. */
+export function buildCash(prices: Partial<Record<Good, number>>, wage: number, feature: Uint8Array, tiles: readonly number[]): number {
+  return laborBill(wage, feature, tiles) + priced(prices, BUILD)
 }
 
 export function laborBill(wage: number, feature: Uint8Array, tiles: readonly number[]): number {
@@ -87,11 +92,26 @@ export function isOpen(house: CaravanHouse): boolean {
   return house.spent >= caravanGoal(house) && house.needs.every((need) => need.hundredths <= 0)
 }
 
-/** A finished cart path runs from a tile beside the house to the map edge. */
-export function roadLinked(structure: Structure, book: RoadBook, size: number): boolean {
+export type MapEdge = "north" | "east" | "south" | "west"
+
+/** A map-edge tile can sit on two edges at once. A corner counts for both. */
+export function tileEdges(index: number, size: number): MapEdge[] {
+  const x = index % size
+  const y = (index - x) / size
+  const edges: MapEdge[] = []
+  if (y === 0) edges.push("north")
+  if (x === size - 1) edges.push("east")
+  if (y === size - 1) edges.push("south")
+  if (x === 0) edges.push("west")
+  return edges
+}
+
+/** Finished road tiles reachable from beside the house, and the map edges those tiles touch. */
+export function reachedEdges(structure: Structure, book: RoadBook, size: number): MapEdge[] {
   const finished = new Set(book.tiles.filter((tile) => tile.spent >= tile.hours).map((tile) => tile.index))
   const seen = new Set<number>()
   const queue: number[] = []
+  const found = new Set<MapEdge>()
   for (const tile of structure.tiles) {
     for (const next of neighbors(tile, size)) {
       if (!finished.has(next) || seen.has(next)) continue
@@ -101,14 +121,19 @@ export function roadLinked(structure: Structure, book: RoadBook, size: number): 
   }
   for (let index = 0; index < queue.length; index++) {
     const tile = queue[index]
-    if (onEdge(tile, size)) return true
+    for (const edge of tileEdges(tile, size)) found.add(edge)
     for (const next of neighbors(tile, size)) {
       if (!finished.has(next) || seen.has(next)) continue
       seen.add(next)
       queue.push(next)
     }
   }
-  return false
+  return [...found]
+}
+
+/** A finished cart path runs from a tile beside the house to the map edge. */
+export function roadLinked(structure: Structure, book: RoadBook, size: number): boolean {
+  return reachedEdges(structure, book, size).length > 0
 }
 
 export function caravanLines(
@@ -534,12 +559,6 @@ function priced(prices: Partial<Record<Good, number>>, items: readonly { good: G
 
 function money(dollars: number): string {
   return `$${Math.round(dollars).toLocaleString("en-US")}`
-}
-
-function onEdge(index: number, size: number): boolean {
-  const x = index % size
-  const y = (index - x) / size
-  return x === 0 || y === 0 || x === size - 1 || y === size - 1
 }
 
 function neighbors(index: number, size: number): number[] {

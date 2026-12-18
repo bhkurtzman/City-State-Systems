@@ -9,9 +9,10 @@ import type { OfficeCrew, PublicWages } from "@/lib/construction"
 import type { Structure } from "@/lib/buildings"
 import { LAND_LABEL, LAND_TYPES, type LandRate, type LandSchedule, type LandType } from "@/lib/land"
 import type { CitizenCensus, ClassCensus, EconomyCensus, EducationCensus } from "@/lib/people"
+import type { TradeView } from "@/lib/trade"
 import { cn } from "@/lib/utils"
 
-export type LedgerId = "population" | "treasury" | "education" | "economy" | "government" | "demand"
+export type LedgerId = "population" | "treasury" | "education" | "economy" | "government" | "demand" | "trade"
 
 export type DemandSector = {
   name: string
@@ -38,6 +39,7 @@ const TITLES: Record<LedgerId, string> = {
   economy: "Economy",
   government: "Government",
   demand: "Demand",
+  trade: "Trade",
 }
 
 type Row = {
@@ -75,6 +77,7 @@ export function LedgerPanel({
   wellbeing,
   lastStarvationDeaths,
   demand,
+  trade,
   onClose,
 }: {
   kind: LedgerId
@@ -107,6 +110,7 @@ export function LedgerPanel({
   wellbeing: { households: number; adults: number; children: number } | null
   lastStarvationDeaths: number | null
   demand: DemandGroup[]
+  trade: TradeView
   onClose: () => void
 }) {
   const rows =
@@ -127,6 +131,9 @@ export function LedgerPanel({
   }
   if (kind === "demand") {
     return <DemandPanel groups={demand} onClose={onClose} />
+  }
+  if (kind === "trade") {
+    return <TradePanel trade={trade} onClose={onClose} />
   }
   if (kind === "population") {
     return (
@@ -509,6 +516,92 @@ const RESOURCE_GROUPS: { name: string; goods: readonly string[] }[] = [
   { name: "Processed Foods", goods: ["Dried fruit", "Spices", "Cheese", "Beer", "Cured fish", "Cured meat"] },
   { name: "Manufactured Goods", goods: ["Lumber", "Barrels", "Leather", "Spun Thread", "Textiles", "Clothing", "Shoes", "Iron rods", "Iron parts", "Iron tools", "Wagon parts"] },
 ]
+
+function TradePanel({ trade, onClose }: { trade: TradeView; onClose: () => void }) {
+  const [tab, setTab] = useState("town")
+  const townRows: Row[] = [
+    { label: "Exports this month", note: "Tons, and the dollars the town was paid.", value: trade.outMonth },
+    { label: "Imports this month", note: "Tons, and the dollars the town paid.", value: trade.inMonth },
+    { label: "Exports, last twelve", note: "The months on record, including this one.", value: trade.outYear },
+    { label: "Imports, last twelve", note: "The months on record, including this one.", value: trade.inYear },
+  ]
+  return (
+    <Card className="w-full shadow-md">
+      <CardHeader>
+        <CardTitle>Trade</CardTitle>
+        <CardAction>
+          <Button type="button" variant="outline" size="sm" aria-label="Close" onClick={onClose}>
+            X
+          </Button>
+        </CardAction>
+      </CardHeader>
+      <CardContent>
+        <Tabs
+          value={tab}
+          onValueChange={(value) => {
+            if (typeof value === "string") setTab(value)
+          }}
+        >
+          <TabsList className="h-auto w-full flex-wrap justify-start">
+            <TabsTrigger value="town" className="px-1.5 text-xs">Town</TabsTrigger>
+            {trade.partners.map((partner) => (
+              <TabsTrigger key={partner.id} value={partner.id} className="px-1.5 text-xs">
+                {partner.title}
+              </TabsTrigger>
+            ))}
+          </TabsList>
+          <TabsContent value="town">
+            <RowList rows={townRows} />
+            {trade.note ? <p className="mt-3 text-xs leading-relaxed text-muted-foreground">{trade.note}</p> : null}
+            {trade.goods.map((good) => (
+              <section key={good.label} className="mt-4">
+                <h3 className="text-sm font-medium">{good.label}</h3>
+                <div className="mt-2">
+                  <RowList
+                    rows={[
+                      { label: "Out, this month", value: good.outMonth, detail: true },
+                      { label: "In, this month", value: good.inMonth, detail: true },
+                      { label: "Out, last twelve", value: good.outYear, detail: true },
+                      { label: "In, last twelve", value: good.inYear, detail: true },
+                    ]}
+                  />
+                </div>
+              </section>
+            ))}
+          </TabsContent>
+          {trade.partners.map((partner) => (
+            <TabsContent key={partner.id} value={partner.id}>
+              <p className="text-xs leading-relaxed text-muted-foreground">{partner.note} The price includes this month's tons. Out and in are this month, then the last twelve.</p>
+              {partner.groups.map((group) => (
+                <section key={group.name} className="mt-4">
+                  <h3 className="text-sm font-medium">{group.name}</h3>
+                  {group.goods.map((good) => (
+                    <div key={good.label} className="mt-3">
+                      <h4 className="text-sm">{good.label}</h4>
+                      <div className="mt-1">
+                        <RowList
+                          rows={[
+                            { label: "Base", value: good.base, detail: true },
+                            { label: "Price", value: good.price, detail: true },
+                            { label: "Buys", value: good.appetite, detail: true },
+                            { label: "Sells", value: good.selling, detail: true },
+                            { label: "Elasticity", value: good.elasticity, detail: true },
+                            { label: "Out", value: good.out, detail: true },
+                            { label: "In", value: good.inn, detail: true },
+                          ]}
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </section>
+              ))}
+            </TabsContent>
+          ))}
+        </Tabs>
+      </CardContent>
+    </Card>
+  )
+}
 
 function EconomyPanel({
   rows,

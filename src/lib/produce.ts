@@ -1,6 +1,6 @@
 import type { PresetId } from "@/lib/climate"
 import type { Structure } from "@/lib/buildings"
-import type { PropertyLine } from "@/lib/land"
+import { foundingScore, keepsProfit, logitPick, type PropertyLine } from "@/lib/land"
 import { hashSeed, mulberry32 } from "@/lib/noise"
 import type { People } from "@/lib/people"
 import { Feature, Terrain, type FeatureId } from "@/lib/types"
@@ -67,6 +67,8 @@ export type Good = (typeof GOODS)[number]
 
 /** One craft, rolled when a workshop is first owned and then kept. */
 export type ShopSpecialty = "sawmill" | "blacksmith" | "smokehouse" | "creamery" | "brewer" | "cooper" | "tanner"
+
+const CRAFT_IDS: readonly ShopSpecialty[] = ["sawmill", "blacksmith", "smokehouse", "creamery", "brewer", "cooper", "tanner"]
 
 const CROP_LABEL: Record<Crop, string> = {
   grain: "Grain",
@@ -216,7 +218,7 @@ const GRAIN_FLAT = 50
 /** Pasture at or above this raises livestock when the flat prairie is under the grain plan. */
 const PASTURE_MIN = 40
 /** Share of grain tiles grown as vegetables, and of pasture tiles grown as fruit. */
-const GARDEN_SHARE = 0.05
+const GARDEN_SHARE = 0.01
 /** Hundredths. One farmstead's fish for the year. */
 const FISH_CAP = 1500
 
@@ -384,10 +386,11 @@ export function workFarms(
   seed: string,
   idMap: Int32Array | null = null,
   saltYield = 0,
-  openingRanks: readonly ShopSpecialty[] = [],
+  openingRanks: readonly { id: ShopSpecialty; profit: number | null }[] = [],
   wealth: Int32Array | null = null,
   buildReserve: (structureId: number) => number = () => 0,
   shopRetail: ReadonlyMap<number, string> = new Map(),
+  adultCost = 0,
 ): { farms: Farms; feature: Uint8Array; fertility: Uint8Array; soilGain: Uint8Array; changedLand: boolean } {
   const ownerOf = new Map(owners.map((row) => [row.structureId, row.owner]))
   const standing = structures.filter((structure) => {
@@ -435,11 +438,17 @@ export function workFarms(
       record.openMonth = month
     }
     if (structure.kind === "workshop" && !record.specialty) {
-      const purse = wealth && owner >= 0 && owner < wealth.length ? wealth[owner] ?? 0 : 0
-      const cash = purse - Math.max(0, buildReserve(structure.id))
-      const affordable = openingRanks.filter((specialty) => canFoundShop(specialty, cash))
-      record.specialty = pickShopSpecialty(affordable, structure.id, seed, year, month) ?? undefined
-      if (record.specialty) record.openMonth = month
+      const chosen = shopRetail.get(structure.id)
+      if (chosen && (CRAFT_IDS as readonly string[]).includes(chosen)) {
+        record.specialty = chosen as ShopSpecialty
+        record.openMonth = month
+      } else {
+        const purse = wealth && owner >= 0 && owner < wealth.length ? wealth[owner] ?? 0 : 0
+        const cash = purse - Math.max(0, buildReserve(structure.id))
+        const affordable = openingRanks.filter((specialty) => canFoundShop(specialty.id, cash))
+        record.specialty = pickShopSpecialty(affordable, structure.id, seed, year, month, adultCost) ?? undefined
+        if (record.specialty) record.openMonth = month
+      }
     }
     if (structure.kind === "shop" && !record.retail) {
       const chosen = shopRetail.get(structure.id)
@@ -499,28 +508,28 @@ function stockRecord(structure: Structure, owner: number, _seed: string): FarmRe
   }
 }
 
-/** 45% the best monthly margin, 25% the second, 15% the third, and the rest split across whatever is left. Fewer than four drop the empty slots and rescale. */
+/** Logit among the specialties this purse can found. The land and the build are already sunk, so the score is the profit alone. A blank profit stays in at three years of keep. */
 export function pickShopSpecialty(
-  ranked: readonly ShopSpecialty[],
+  ranked: readonly { id: ShopSpecialty; profit: number | null }[],
   structureId: number,
   seed: string,
   year: number,
   month: number,
+  adultCost = 0,
 ): ShopSpecialty | null {
-  if (ranked.length === 0) return null
-  const rng = mulberry32(hashSeed(`${seed}:shop:${structureId}:${year}:${month}`))
-  const roll = rng()
-  const raw = ranked.map((_, index) => {
-    if (ranked.length >= 4 && index >= 3) return 0.15 / (ranked.length - 3)
-    return [0.45, 0.25, 0.15, 0.15][index] ?? 0
-  })
-  const total = raw.reduce((sum, weight) => sum + weight, 0)
-  let cursor = 0
-  for (let index = 0; index < ranked.length; index++) {
-    cursor += raw[index] / total
-    if (roll < cursor) return ranked[index]
-  }
-  return ranked[ranked.length - 1]
+  const open = ranked.filter((specialty) => keepsProfit(specialty.profit, adultCost))
+  if (open.length === 0) return null
+  const roll = mulberry32(hashSeed(`${seed}:shop:${structureId}:${year}:${month}`))()
+  return logitPick(
+    open.map((specialty) => ({ item: specialty.id, score: foundingScore(specialty.profit, 0, adultCost) })),
+    adultCost,
+    roll,
+  )
+}
+
+/** Dollars that must remain after the plot, the man-hours, and the materials. */
+export function craftPurse(specialty: ShopSpecialty): number {
+  return SHOP_PURSE[specialty]
 }
 
 const SHOP_PURSE: Record<ShopSpecialty, number> = {

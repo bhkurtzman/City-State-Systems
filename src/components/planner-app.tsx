@@ -57,15 +57,15 @@ import {
 } from "@/lib/people"
 import { applyBuild, canBuild, commitSettlement, emptySettlement, structureAt, structureLabel, type BuildTool, type Structure } from "@/lib/buildings"
 import { LINEAGES, type Lineage } from "@/lib/surname-banks"
-import { applyBought, caravanLines, emptyCaravans, isOpen, laborBill, materialOrders, moveInCash, openCaps, roadLinked, staffCaravans, teamsterIds, workCaravans, type CaravanHouse } from "@/lib/caravan"
+import { applyBought, buildCash, caravanLines, emptyCaravans, isOpen, laborBill, materialOrders, moveInCash, openCaps, roadLinked, staffCaravans, teamsterIds, workCaravans, type CaravanHouse } from "@/lib/caravan"
 import { applyWorkshopBought, closedWorkshops, emptyWorkshops, materialReserve, trackWorkshops, workshopCash, workshopLabor, workshopLines, workshopOrders, type WorkshopSite } from "@/lib/workshop"
-import { chooseShopSpecialty, RETAIL_NAME, RETAIL_ORDER, shopCash, shopLabor, shopLines, trackShops } from "@/lib/shop"
+import { fillDollars, RETAIL_NAME, RETAIL_ORDER, shopCash, shopLabor, shopLines, trackShops } from "@/lib/shop"
 import { applyGrammarBought, emptyGrammars, enrollGrammars, grammarLines, grammarOrders, grammarSession, headmasterIds, remapGrammars, setGrammarTuition, staffGrammars, trackGrammars, type GrammarSchool } from "@/lib/grammar"
 import { applySchoolBought, emptySchools, enrollSchools, remapSchools, SCHOOL_ENROLL_MONTH, schoolLines, schoolOrders, schoolSession, setSchoolTuition, staffSchools, teacherIds, trackSchools, type SchoolHouse } from "@/lib/school"
-import { defaultLandSchedule, emptyHoldings, plotSalePrice, propertyLines, settleHoldings, yearlyUrbanTile, type Holding, type LandSchedule } from "@/lib/land"
+import { defaultLandSchedule, emptyHoldings, plotSalePrice, propertyLines, recordedProfit, settleHoldings, yearlyUrbanTile, type Holding, type LandSchedule } from "@/lib/land"
 import { emptyFarms, productionLines, workFarms, type Good, type ShopSpecialty } from "@/lib/produce"
 import { assignOffices, emptyRoads, eraseRoad, idleOffices, paintRoad, projectAt, projectLines, projectOfOffice, roadCells, runRoads, supplyOrders, type RoadBook } from "@/lib/roads"
-import { beerSoldYear, emptyTown, householdSupplyBill, livingCosts, marketLines, marketSale, shopOpening, townPriceRows, tradeLines, tradeMonth, workshopOpening, type ShipHouse } from "@/lib/trade"
+import { beerSoldYear, emptyTown, householdSupplyBill, livingCosts, marketLines, marketSale, shopOpening, townPriceRows, tradeLines, tradeMonth, tradeReport, workshopOpening, type ShipHouse } from "@/lib/trade"
 import { runGeneration } from "@/lib/run-generation"
 import { monthWeather } from "@/lib/weather"
 import { LAYERS, type Coast, type LayerId, type MapSize, type MonthClimate, type World } from "@/lib/types"
@@ -456,6 +456,14 @@ export function PlannerApp() {
     const caravanOpen = !!(caravan && caravanRow && isOpen(caravan))
     const shipHouses = shipHousesNow(caravans, settlement.structures, holdings.rows, roads, world.size)
     const demand = demandRows(people, settlement.structures, holdings.rows, farms, town, caravans, shipHouses)
+    const trade = tradeReport(
+      town,
+      settlement.structures,
+      new Set(holdings.rows.filter((row) => row.owner >= 0).map((row) => row.structureId)),
+      roads,
+      world.terrain,
+      seed.trim() || "0",
+    )
     const buildNeeds = [
       ...supplyOrders(roads, farms, settlement.structures, calendarMonth, new Set(offices.filter((office) => office.crew.length > 0).map((office) => office.structureId))),
       ...materialOrders(caravans, holdings.rows),
@@ -474,7 +482,7 @@ export function PlannerApp() {
             ...(selected.kind === "shop" ? shopLines(selected, shop, wages.e1, town.prices, world.feature) : []),
             ...(selected.kind === "schoolhouse" ? schoolLines(selected, schools.find((site) => site.structureId === selected.id) ?? null, people) : []),
             ...(selected.kind === "grammar-school" ? grammarLines(selected, grammars.find((site) => site.structureId === selected.id) ?? null, people) : []),
-            ...tradeLines(selected, holdings, town, caravanOpen),
+            ...tradeLines(selected, holdings, town, caravanOpen, settlement.structures, roads, world.terrain, seed.trim() || "0"),
             ...marketLines(selected, farms),
             ...(officeJob ? [{ label: "Project", value: `Cart path ${officeJob.id}` }] : []),
           ]
@@ -538,6 +546,13 @@ export function PlannerApp() {
                 described={`Demand. ${demandSummary(demand)}`}
                 pressed={ledger === "demand"}
                 onClick={() => setLedger((current) => (current === "demand" ? null : "demand"))}
+              />
+              <BarStat
+                label="Trade"
+                value={trade.bar}
+                described={trade.described}
+                pressed={ledger === "trade"}
+                onClick={() => setLedger((current) => (current === "trade" ? null : "trade"))}
               />
             </div>
             <div className="flex items-center gap-1">
@@ -682,7 +697,7 @@ export function PlannerApp() {
                   lastRate={fertility?.lastRate ?? null}
                   schooling={schooling}
                   economy={economy}
-                  prices={townPriceRows(town, farms, settlement.structures, holdings, people, world.months[calendarMonth].low, world.terrain, world.feature, world.months.map((item) => item.low), seed.trim() || "0", calendarYear, yearlyUrbanTile(landSchedule), shipHouses, new Set([...closedWorkshops(workshops), ...closedWorkshops(shops)]), buildNeeds, foundedYear, calendarMonth)}
+                  prices={townPriceRows(town, farms, settlement.structures, holdings, people, world.months[calendarMonth].low, world.terrain, world.feature, world.months.map((item) => item.low), seed.trim() || "0", calendarYear, yearlyUrbanTile(landSchedule), shipHouses, new Set([...closedWorkshops(workshops), ...closedWorkshops(shops)]), buildNeeds, foundedYear, calendarMonth, roads)}
                   living={costs.full}
                   classes={classes}
                   homelessFamilies={residence?.homelessFamilies ?? null}
@@ -701,6 +716,7 @@ export function PlannerApp() {
                   wellbeing={wellbeing}
                   lastStarvationDeaths={starvation.lastDeaths}
                   demand={demand}
+                  trade={trade}
                   onClose={() => setLedger(null)}
                 />
               </div>
@@ -908,16 +924,23 @@ export function PlannerApp() {
                     if (structure.kind === "shop") return shopCash(town.prices, wages.e1, shops.find((site) => site.structureId === structure.id) ?? null, world.feature, structure.tiles)
                     return 0
                   },
-                  shop: {
-                    choose: (structure, purse) =>
-                      chooseShopSpecialty(retailOpening, structure.id, gameSeed, nextYear, nextMonth, purse, town.prices),
-                    commit: () => {},
-                  },
                   linked: (structure) => roadLinked(structure, roads, world.size),
                   labor: (structure) => {
                     if (structure.kind === "caravan-house") return laborBill(wages.e1, world.feature, structure.tiles)
                     if (structure.kind === "workshop" && !workshops.some((site) => site.structureId === structure.id)) return workshopLabor(wages.e1, world.feature, structure.tiles)
                     if (structure.kind === "shop" && !shops.some((site) => site.structureId === structure.id)) return shopLabor(wages.e1, world.feature, structure.tiles)
+                    return 0
+                  },
+                },
+                {
+                  farmer: recordedProfit(town.farmerProfit),
+                  trader: recordedProfit(town.traderProfit),
+                  crafts: opening,
+                  retail: retailOpening.map((choice) => ({ ...choice, fill: fillDollars(choice.id, town.prices) })),
+                  build: (structure) => {
+                    if (structure.kind === "caravan-house") return buildCash(town.prices, wages.e1, world.feature, structure.tiles)
+                    if (structure.kind === "workshop") return workshopCash(town.prices, wages.e1, workshops.find((site) => site.structureId === structure.id) ?? null, world.feature, structure.tiles)
+                    if (structure.kind === "shop") return shopCash(town.prices, wages.e1, shops.find((site) => site.structureId === structure.id) ?? null, world.feature, structure.tiles)
                     return 0
                   },
                 },
@@ -955,6 +978,7 @@ export function PlannerApp() {
                 taught.people.wealth,
                 (structureId) => materialReserve(tracked.find((site) => site.structureId === structureId) ?? trackedShops.find((site) => site.structureId === structureId) ?? null, town.prices),
                 landStep.shops,
+                costs.full,
               )
               const claimed = assignOffices(roads, staffed.offices, placed.structures)
               const caps = shipHousesNow(crewed.houses, placed.structures, landStep.holdings.rows, roads, world.size)
@@ -983,6 +1007,7 @@ export function PlannerApp() {
                 roads,
                 foundedYear,
                 retailOpening,
+                costs.full,
               )
               const ground = worked.changedLand ? worked.feature : world.feature
               const built = runRoads(claimed, traded.farms, ground, staffed.offices, placed.structures, nextMonth, nextYear, gameSeed)

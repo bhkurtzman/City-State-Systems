@@ -839,6 +839,26 @@ export function propertySeekers(people: People, owned: ReadonlySet<number>): num
   return seekers
 }
 
+/**
+ * Household heads with no house. A younger son still living with his father is
+ * a seeker, and he is not in this set. A spouse's house counts.
+ */
+export function homelessHeads(people: People, owned: ReadonlySet<number>): Set<number> {
+  const headOf = residenceMap(people, owned)
+  const heads = new Set<number>()
+  for (let id = 0; id < people.age.length; id++) {
+    if (people.alive[id] === 0 || headOf[id] !== id) continue
+    if ((people.retired?.[id] ?? 0) !== 0) continue
+    if (owned.has(id)) continue
+    const mate = people.spouse[id]
+    if (isAlive(people, mate) && owned.has(mate)) continue
+    if (!isAlive(people, mate) && people.age[id] < MIN_ADULT_AGE) continue
+    if (!isAlive(people, mate) && (people.occupation?.[id] ?? OCCUPATION.unemployed) === OCCUPATION.student) continue
+    heads.add(id)
+  }
+  return heads
+}
+
 function isAlive(people: People, id: number): boolean {
   return id >= 0 && id < people.alive.length && people.alive[id] !== 0
 }

@@ -1,5 +1,6 @@
 import type { Structure } from "@/lib/buildings"
-import { noteOperatingIncome, occupantCount, openIncomeMonth, propertySeekers, type People } from "@/lib/people"
+import { hashSeed, mulberry32 } from "@/lib/noise"
+import { homelessHeads, noteOperatingIncome, occupantCount, openIncomeMonth, propertySeekers, type People } from "@/lib/people"
 import { Feature, Terrain } from "@/lib/types"
 
 /** A sale price is twenty yearly lease payments. */
@@ -75,13 +76,70 @@ type Quote = {
   lease: number
 }
 
+/** Twelve-month mean, or null when fewer than twelve months are on record. */
+export function recordedProfit(history: readonly number[] | undefined): number | null {
+  if (!history || history.length < 12) return null
+  let sum = 0
+  for (const value of history) sum += value
+  return sum / history.length
+}
+
+/** A blank reading stays open. A measured average under twice one adult's keep does not. */
+export function keepsProfit(profit: number | null, adultCost: number): boolean {
+  if (profit === null) return true
+  return profit >= Math.max(0, adultCost) * 2
+}
+
+/**
+ * Blank readings score three years of keep and skip the capital charge.
+ * A measured profit subtracts one twentieth of the founding bill.
+ */
+export function foundingScore(profit: number | null, capital: number, adultCost: number): number {
+  const living = Math.max(0, adultCost)
+  if (profit === null) return living * 3
+  return profit - capital / 20
+}
+
+/** One adult's keep of score is one e-fold. The roll is in [0, 1). */
+export function logitPick<T>(options: readonly { item: T; score: number }[], adultCost: number, roll: number): T | null {
+  if (options.length === 0) return null
+  if (options.length === 1) return options[0].item
+  const scale = Math.max(1, adultCost)
+  let peak = options[0].score
+  for (const option of options) if (option.score > peak) peak = option.score
+  const weights = options.map((option) => Math.exp((option.score - peak) / scale))
+  let cursor = roll * weights.reduce((sum, weight) => sum + weight, 0)
+  for (let index = 0; index < options.length; index++) {
+    cursor -= weights[index]
+    if (cursor <= 0) return options[index].item
+  }
+  return options[options.length - 1].item
+}
+
+export type FoundingOffer = {
+  /** Twelve-month farm profit, or null when that reading does not exist yet. */
+  farmer: number | null
+  /** Twelve-month trade profit, or null when that reading does not exist yet. */
+  trader: number | null
+  crafts: readonly { id: string; profit: number | null; purse: number }[]
+  retail: readonly { id: string; profit: number | null; fill: number }[]
+  /** Construction dollars besides the land. A caravan leaves out its operating year. */
+  build: (structure: Structure) => number
+}
+
 /**
  * Record new plots, return a dead owner's plot to the state, charge leases
  * that are due, then offer anything the state still holds.
- * Gated plots go first, largest first, each to the wealthiest buyer who can
- * pay. For the first ten years a market needs $2,000 and a post, workshop, or
- * large farm needs $1,000. After that the purse is five years of one adult's keep.
- * A shack is offered last and uses the small-farm purse rule.
+ * With a founding table, the wealthiest seeker draws one plot. A market goes
+ * first. A trading family is offered a caravan house next, when trade is open.
+ * The draw then covers farms, workshop specialties, shop specialties, posts,
+ * and caravan houses. A blank profit scores three years of keep. A measured
+ * profit subtracts one twentieth of that plot's sale and construction. A shop's
+ * fill stays a purse test. Trade and a measured specialty under twice one adult's
+ * keep stay off the table. A farm does not. A sawpit follows the draw. A shack
+ * is last and goes only to a homeless household.
+ * Without that table, gated plots go first, largest first, each to the
+ * wealthiest buyer who can pay.
  */
 export function settleHoldings(
   holdings: Holdings,
@@ -99,8 +157,8 @@ export function settleHoldings(
   workshopsOpen = true,
   foundedYear = year,
   caravan: CaravanOffer | null = null,
+  founding: FoundingOffer | null = null,
 ): { holdings: Holdings; people: People; toTreasury: number; vacated: number[]; shops: ReadonlyMap<number, string> } {
-  void seed
   const byId = new Map(structures.map((structure) => [structure.id, structure]))
   const rows = holdings.rows
     .filter((row) => {
@@ -150,7 +208,9 @@ export function settleHoldings(
     const quotes = new Map(unsold.map((row) => [row.structureId, quoteFor(byId.get(row.structureId) as Structure, terrain, feature, size, schedule)]))
     const owned = new Set<number>()
     for (const row of rows) if (row.owner >= 0) owned.add(row.owner)
-    const offered = offerByWealth(unsold, quotes, byId, people, owned, wealth, income, incomeLog, month, adultCost, workshopsOpen, year, foundedYear, rows, caravan)
+    const offered = founding
+      ? offerByProfit(unsold, quotes, byId, people, owned, wealth, income, incomeLog, month, adultCost, year, foundedYear, rows, caravan, seed, founding)
+      : offerByWealth(unsold, quotes, byId, people, owned, wealth, income, incomeLog, month, adultCost, workshopsOpen, year, foundedYear, rows, caravan)
     toTreasury += offered.paid
     vacated = offered.vacated
     shops = offered.shops
@@ -239,6 +299,165 @@ type CaravanOffer = {
     choose: (structure: Structure, purse: number) => string | null
     commit: (specialty: string) => void
   }
+}
+
+type DrawnPlot = { row: Holding; structure: Structure; quote: Quote; specialty: string | null; score: number }
+
+function offerByProfit(
+  unsold: Holding[],
+  quotes: Map<number, Quote>,
+  byId: Map<number, Structure>,
+  people: People,
+  owned: ReadonlySet<number>,
+  wealth: Int32Array,
+  income: Int32Array,
+  incomeLog: Int32Array,
+  month: number,
+  adultCost: number,
+  year: number,
+  foundedYear: number,
+  rows: Holding[],
+  caravan: CaravanOffer | null,
+  seed: string,
+  founding: FoundingOffer,
+): { paid: number; vacated: number[]; shops: Map<number, string> } {
+  let traders = caravanTraders(rows, byId, people)
+  let seekers = propertySeekers(people, owned)
+  const vacated: number[] = []
+  const shops = new Map<number, string>()
+  const homeless = homelessHeads(people, owned)
+  const tradeOpen = keepsProfit(founding.trader, adultCost)
+  let paid = 0
+  const take = (row: Holding, structure: Structure, quote: Quote, id: number, specialty: string | null) => {
+    paid += assign(row, structure, quote, id, wealth, income, incomeLog, month)
+    const labor = caravan?.labor(structure) ?? 0
+    if (labor > 0 && id < wealth.length) {
+      wealth[id] -= labor
+      noteOperatingIncome(income, incomeLog, id, -labor, month)
+      paid += labor
+    }
+    if (structure.kind === "caravan-house") vacated.push(...vacatePosts(rows, byId, id))
+    if (specialty) shops.set(structure.id, specialty)
+    seekers = seekers.filter((seeker) => seeker !== id)
+    traders = traders.filter((seeker) => seeker !== id)
+  }
+  const menuFor = (id: number): DrawnPlot[] => {
+    const purse = wealth[id] ?? 0
+    const options: DrawnPlot[] = []
+    for (const row of unsold) {
+      if (row.owner >= 0) continue
+      const structure = byId.get(row.structureId) as Structure
+      const quote = quotes.get(row.structureId) as Quote
+      const land = quote.tenure === "sale" ? quote.due : 0
+      const built = founding.build(structure)
+      if (structure.kind === "farmstead") {
+        if (!canBuy(purse, quote, structure, adultCost, year, foundedYear)) continue
+        options.push({ row, structure, quote, specialty: null, score: foundingScore(founding.farmer, land, adultCost) })
+        continue
+      }
+      if (structure.kind === "workshop") {
+        const extra = caravan?.extra(structure) ?? 0
+        if (!canBuy(purse, quote, structure, adultCost, year, foundedYear, extra)) continue
+        for (const craft of founding.crafts) {
+          if (!keepsProfit(craft.profit, adultCost)) continue
+          if (purse < quote.due + extra + craft.purse) continue
+          options.push({ row, structure, quote, specialty: craft.id, score: foundingScore(craft.profit, land + built, adultCost) })
+        }
+        continue
+      }
+      if (structure.kind === "shop") {
+        const extra = caravan?.extra(structure) ?? Number.POSITIVE_INFINITY
+        if (!Number.isFinite(extra)) continue
+        const keep = Math.max(0, Math.floor(adultCost))
+        const left = purse - quote.due - extra - keep
+        if (left < 0) continue
+        for (const line of founding.retail) {
+          if (!keepsProfit(line.profit, adultCost)) continue
+          if (line.fill > left) continue
+          options.push({ row, structure, quote, specialty: line.id, score: foundingScore(line.profit, land + built, adultCost) })
+        }
+        continue
+      }
+      if (structure.kind === "trading-post") {
+        if (!tradeOpen || !canBuy(purse, quote, structure, adultCost, year, foundedYear)) continue
+        options.push({ row, structure, quote, specialty: null, score: foundingScore(founding.trader, land, adultCost) })
+        continue
+      }
+      if (structure.kind === "caravan-house") {
+        if (!tradeOpen || !caravan?.linked(structure)) continue
+        const extra = caravan.extra(structure)
+        if (!canBuy(purse, quote, structure, adultCost, year, foundedYear, extra)) continue
+        options.push({ row, structure, quote, specialty: null, score: foundingScore(founding.trader, land + built, adultCost) })
+      }
+    }
+    options.sort((a, b) => a.structure.id - b.structure.id || (a.specialty ?? "").localeCompare(b.specialty ?? ""))
+    return options
+  }
+
+  for (const row of unsold.filter((item) => byId.get(item.structureId)?.kind === "market").sort(bySize(byId))) {
+    if (row.owner >= 0) continue
+    const structure = byId.get(row.structureId) as Structure
+    const quote = quotes.get(row.structureId) as Quote
+    const pick = richest(seekers.filter((id) => canBuy(wealth[id] ?? 0, quote, structure, adultCost, year, foundedYear)), wealth)
+    if (pick === undefined) continue
+    take(row, structure, quote, pick, null)
+  }
+  if (tradeOpen) {
+    for (const row of unsold.filter((item) => byId.get(item.structureId)?.kind === "caravan-house").sort(bySize(byId))) {
+      if (row.owner >= 0) continue
+      const structure = byId.get(row.structureId) as Structure
+      if (!caravan?.linked(structure)) continue
+      const quote = quotes.get(row.structureId) as Quote
+      const extra = caravan.extra(structure)
+      const pick = richest(traders.filter((id) => canBuy(wealth[id] ?? 0, quote, structure, adultCost, year, foundedYear, extra)), wealth)
+      if (pick === undefined) continue
+      take(row, structure, quote, pick, null)
+    }
+  }
+  for (const id of [...seekers].sort((a, b) => (wealth[b] ?? 0) - (wealth[a] ?? 0) || a - b)) {
+    if (!seekers.includes(id)) continue
+    const options = menuFor(id)
+    if (options.length === 0) continue
+    const pick = logitPick(options.map((option) => ({ item: option, score: option.score })), adultCost, mulberry32(hashSeed(`${seed}:found:${id}:${year}:${month}`))())
+    if (!pick) continue
+    take(pick.row, pick.structure, pick.quote, id, pick.specialty)
+  }
+  for (const row of unsold.filter((item) => byId.get(item.structureId)?.kind === "sawpit").sort(bySize(byId))) {
+    if (row.owner >= 0) continue
+    const structure = byId.get(row.structureId) as Structure
+    const quote = quotes.get(row.structureId) as Quote
+    const pick = richest(seekers.filter((id) => canBuy(wealth[id] ?? 0, quote, structure, adultCost, year, foundedYear)), wealth)
+    if (pick === undefined) continue
+    take(row, structure, quote, pick, null)
+  }
+  for (const row of unsold.filter((item) => byId.get(item.structureId)?.kind === "shack").sort(bySize(byId))) {
+    if (row.owner >= 0) continue
+    const structure = byId.get(row.structureId) as Structure
+    const quote = quotes.get(row.structureId) as Quote
+    const pick = richest(
+      seekers.filter((id) => homeless.has(id) && canBuy(wealth[id] ?? 0, quote, structure, adultCost, year, foundedYear)),
+      wealth,
+    )
+    if (pick === undefined) continue
+    take(row, structure, quote, pick, null)
+  }
+  return { paid, vacated, shops }
+}
+
+function bySize(byId: Map<number, Structure>): (a: Holding, b: Holding) => number {
+  return (a, b) => {
+    const left = byId.get(a.structureId) as Structure
+    const right = byId.get(b.structureId) as Structure
+    return right.tiles.length - left.tiles.length || a.structureId - b.structureId
+  }
+}
+
+function richest(ids: readonly number[], wealth: Int32Array): number | undefined {
+  let best: number | undefined
+  for (const id of ids) {
+    if (best === undefined || (wealth[id] ?? 0) > (wealth[best] ?? 0) || ((wealth[id] ?? 0) === (wealth[best] ?? 0) && id < best)) best = id
+  }
+  return best
 }
 
 function offerByWealth(

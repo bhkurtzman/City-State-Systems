@@ -1,5 +1,5 @@
 import { coverClear, type Structure } from "@/lib/buildings"
-import type { PropertyLine } from "@/lib/land"
+import { foundingScore, keepsProfit, logitPick, type PropertyLine } from "@/lib/land"
 import { hashSeed, mulberry32 } from "@/lib/noise"
 import { formatTons, GOOD_LABEL, type FarmRecord, type Farms, type Good } from "@/lib/produce"
 import { type WorkshopSite } from "@/lib/workshop"
@@ -127,51 +127,48 @@ export function fillDollars(kind: RetailSpecialty, prices: Partial<Record<Good, 
 }
 
 /**
- * 45% the best specialty, 25% the second, 15% the third, and the rest split across whatever is left.
- * Fewer than four drop the empty slots and rescale. The purse has to cover a fill of the specialty.
+ * Logit among the specialties this purse can stock. The land and the build are
+ * already sunk. A blank profit stays in at three years of keep, and the fill
+ * is only a purse test.
  */
 export function chooseShopSpecialty(
-  ranked: readonly RetailSpecialty[],
+  ranked: readonly { id: RetailSpecialty; profit: number | null }[],
   structureId: number,
   seed: string,
   year: number,
   month: number,
   purse: number,
   prices: Partial<Record<Good, number>>,
+  adultCost = 0,
 ): RetailSpecialty | null {
-  const affordable = ranked.filter((kind) => fillDollars(kind, prices) <= purse)
+  const affordable = ranked.filter((kind) => keepsProfit(kind.profit, adultCost) && fillDollars(kind.id, prices) <= purse)
   if (affordable.length === 0) return null
   const roll = mulberry32(hashSeed(`${seed}:retail:${structureId}:${year}:${month}`))()
-  const raw = affordable.map((_, index) => {
-    if (affordable.length >= 4 && index >= 3) return 0.15 / (affordable.length - 3)
-    return [0.45, 0.25, 0.15, 0.15][index] ?? 0
-  })
-  const total = raw.reduce((sum, weight) => sum + weight, 0)
-  let cursor = 0
-  for (let index = 0; index < affordable.length; index++) {
-    cursor += raw[index] / total
-    if (roll < cursor) return affordable[index]
-  }
-  return affordable[affordable.length - 1]
+  return logitPick(
+    affordable.map((kind) => ({ item: kind.id, score: foundingScore(kind.profit, 0, adultCost) })),
+    adultCost,
+    roll,
+  )
 }
 
 /** An owned shop with no specialty draws from this month's ranked list. Every shop uses that same list. */
 export function assignShopSpecialties(
   farms: Farms,
   structures: readonly Structure[],
-  ranked: readonly RetailSpecialty[],
+  ranked: readonly { id: RetailSpecialty; profit: number | null }[],
   prices: Partial<Record<Good, number>>,
   wealth: Int32Array,
   seed: string,
   month: number,
   year: number,
   closed: ReadonlySet<number>,
+  adultCost = 0,
 ): void {
   const shops = structures.filter((structure) => structure.kind === "shop" && !structure.pending && !structure.removing && !closed.has(structure.id)).sort((a, b) => a.id - b.id)
   for (const structure of shops) {
     const row = farms.rows.find((item) => item.structureId === structure.id)
     if (!row || row.owner < 0 || row.retail) continue
-    const pick = chooseShopSpecialty(ranked, structure.id, seed, year, month, wealth[row.owner] ?? 0, prices)
+    const pick = chooseShopSpecialty(ranked, structure.id, seed, year, month, wealth[row.owner] ?? 0, prices, adultCost)
     if (pick) row.retail = pick
   }
 }
