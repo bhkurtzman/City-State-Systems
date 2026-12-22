@@ -323,7 +323,7 @@ export function runRoads(
 ): { book: RoadBook; farms: Farms; feature: Uint8Array; changedLand: boolean } {
   const assigned = assignOffices(book, offices, structures)
   const rows = farms.rows.map((row) => ({ ...row, store: { ...row.store } }))
-  const nextFarms: Farms = { rows }
+  const nextFarms: Farms = { ...farms, rows }
   let feature = featureIn
   let changed = false
   const write = () => {

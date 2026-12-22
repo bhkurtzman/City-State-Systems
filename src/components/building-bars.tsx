@@ -22,7 +22,7 @@ const BUILD_INFO: Partial<Record<BuildTool, { name: string; detail: string }>> =
   },
   "trading-post": {
     name: "Trading Post",
-    detail: "A 2×2 post. Up to three. Moves 1 t each way per month. Takes 3 t of grain in November. Buys a ton of fuel grain from a farm when the bin falls under 0.3 t. Each ton shipped either way uses 0.3 t of that grain and pays $100. In January, a 5% chance to use 0.1 t of leather and a 5% chance to use 0.1 t of iron tools. Keeps 3 t of livestock and, in July, has a 15% chance to use 1 t.",
+    detail: "A 2×2 post. One per town. Free to place, with no family, supplies, or fuel. In July the market or the construction office may buy 1 t of salt, leather, textiles, clothing, shoes, iron parts, or iron tools at the regional price plus $100. The same July it buys up to 1 t of spun thread from farmers, in 0.1 t lots at $120.",
   },
   market: {
     name: "Market",
@@ -58,7 +58,11 @@ const BUILD_INFO: Partial<Record<BuildTool, { name: string; detail: string }>> =
   },
   "caravan-house": {
     name: "Caravan House",
-    detail: "A 2×3 house. 1,500 man-hours, 40 t of lumber, 0.4 t of iron parts, and 1 t of wagon parts. Hauls goods once a finished road reaches the map edge. Takes 4 t of grain in November. Buys a ton of fuel grain from a farm when the bin falls under 1 t. Each ton shipped either way uses 0.3 t of that grain and pays $100. Buys 3 t of livestock and, in July, has a 15% chance to use 1 t.",
+    detail: "A 2×3 house. 1,500 man-hours, 40 t of lumber, 0.4 t of iron parts, and 1 t of wagon parts. Hauls 1 t each way, or 2 t once both teamsters are hired, after a finished road reaches the map edge. Takes 4 t of grain in November. Buys a ton of fuel grain from a farm when the bin falls under 1 t. Each ton shipped either way uses 0.3 t of that grain and pays $100. Buys 3 t of livestock and, in July, has a 15% chance to use 1 t.",
+  },
+  wharf: {
+    name: "Wharf",
+    detail: "A 2×3 on flat ground, half on land and half in water that reaches the sea. Two tiles of open water stand beyond the water half, and the line past them hits land before the map edge. A sea berth also needs land toward the open ocean. 2,000 man-hours, 50 t of wood, 30 t of lumber, and 0.3 t of iron parts. Each wetland tile adds 30 man-hours and 1 t of wood. A cog and six hands carry 40 t each way to Coastal 1 and Coastal 2. The fee is $10 a ton.",
   },
 }
 
@@ -77,6 +81,7 @@ const INFRASTRUCTURE: readonly { id: BuildTool; label: string; enabled: boolean 
 const PRODUCTION: readonly { id: BuildTool; label: string; enabled: boolean }[] = [
   { id: "workshop", label: "Workshop", enabled: true },
   { id: "caravan-house", label: "Caravan House", enabled: true },
+  { id: "wharf", label: "Wharf", enabled: true },
 ]
 
 const RESIDENTIAL: readonly { id: BuildTool; label: string; enabled: boolean }[] = [

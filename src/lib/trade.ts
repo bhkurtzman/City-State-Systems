@@ -6,7 +6,9 @@ import type { PropertyLine } from "@/lib/land"
 import { isWater, type Structure } from "@/lib/buildings"
 import { emptyRoads, pantryOrders, type RoadBook } from "@/lib/roads"
 import { Feature, Terrain } from "@/lib/types"
-import { bindPartners, elasticityPrice, landEdges, makePartners, openEdges, postEdgeOf, roadEdges, type PartnerFlow, type TradeDesk, type MapEdge } from "@/lib/partners"
+import { reachedEdges, type CaravanHouse } from "@/lib/caravan"
+import { bindCoastal, bindPartners, elasticityPrice, landEdges, makeCoastalPartners, makePartners, openEdges, roadEdges, type PartnerEdge, type PartnerFlow, type TradeDesk, type MapEdge } from "@/lib/partners"
+import { basePrice, burnFuel, canSail, COASTAL_FEE, COG_PRICE, fuelGaps, fuelReady, januaryDraw, openingBill, restockWants, WHARF_WAY, type WharfHouse } from "@/lib/wharf"
 import { assignShopSpecialties, RETAIL_NAME, RETAIL_ORDER, shopLineTarget, type RetailSpecialty } from "@/lib/shop"
 
 /** Hundredths of a ton. */
@@ -410,7 +412,9 @@ export type Shipment = {
   dollars: number
   /** What the partner paid or charged for this ton. */
   foreign?: number
-  edge?: MapEdge
+  edge?: PartnerEdge
+  /** Tons in this shipment. A missing value is one ton. */
+  tons?: number
 }
 
 export type TownTrade = {
@@ -496,11 +500,21 @@ export type TradeView = {
   partners: TradePartnerTab[]
 }
 
+/** Town prices at the founding. Other goods open on the regional list, or at $1 when they have none. */
+const OPENING_PRICE: Partial<Record<Good, number>> = {
+  grain: 80,
+  "dried-fruit": 100,
+  spices: 350,
+  cheese: 200,
+  "cured-fish": 75,
+  "cured-meat": 250,
+}
+
 export function emptyTown(): TownTrade {
   const prices = {} as Record<Good, number>
   const stock = {} as Record<Good, number>
   for (const good of GOODS) {
-    prices[good] = WEST_EUROPE[good]?.price ?? PRICE_FLOOR
+    prices[good] = OPENING_PRICE[good] ?? WEST_EUROPE[good]?.price ?? PRICE_FLOOR
     stock[good] = 0
   }
   return { prices, stock, stockOwner: {}, stockAsk: {}, stockPost: {}, shipments: [] }
@@ -515,6 +529,35 @@ const TRADE_GROUPS: { name: string; goods: readonly Good[] }[] = [
   { name: "Manufactured goods", goods: ["lumber", "barrels", "leather", "spun-thread", "textiles", "clothing", "shoes", "iron", "iron-parts", "iron-tools", "wagon-parts"] },
 ]
 
+/** July. The trading post trades with its own foreign merchant in that month only. */
+const POST_SHIP_MONTHS = new Set([6])
+const MERCHANT_IMPORTS: readonly Good[] = ["salt", "leather", "textiles", "clothing", "shoes", "iron-parts", "iron-tools"]
+const MERCHANT_FEE = 100
+const THREAD_LOT = 10
+const THREAD_LOT_PAY = 120
+const THREAD_TON_PRICE = 1200
+const THREAD_CAP = 100
+
+function postShips(month: number): boolean {
+  return POST_SHIP_MONTHS.has(month)
+}
+
+function postGood(good: Good): boolean {
+  return MERCHANT_IMPORTS.includes(good) || good === "spun-thread"
+}
+
+function merchantAsk(good: Good): number | null {
+  const regional = WEST_EUROPE[good]
+  if (!regional || regional.import === false) return null
+  return regional.price
+}
+
+function standingPost(structures: readonly Structure[]): Structure | null {
+  return structures
+    .filter((structure) => structure.kind === "trading-post" && !structure.pending && !structure.removing)
+    .sort((a, b) => a.id - b.id)[0] ?? null
+}
+
 function blankTally(): TradeTally {
   return { outTons: 0, outDollars: 0, inTons: 0, inDollars: 0 }
 }
@@ -523,11 +566,12 @@ function tallyShipments(shipments: readonly Shipment[]): Partial<Record<Good, Tr
   const goods: Partial<Record<Good, TradeTally>> = {}
   for (const item of shipments) {
     const row = goods[item.good] ?? blankTally()
+    const tons = item.tons ?? 1
     if (item.way === "export") {
-      row.outTons += 1
+      row.outTons += tons
       row.outDollars += item.dollars
     } else {
-      row.inTons += 1
+      row.inTons += tons
       row.inDollars += item.dollars
     }
     goods[item.good] = row
@@ -575,6 +619,84 @@ function edgeSentence(edges: readonly MapEdge[]): string {
   return `${list[0].toUpperCase()}${list.slice(1)} stay closed until a road reaches them.`
 }
 
+const COAST_NAME: Record<string, string> = { "coastal-1": "Coastal 1", "coastal-2": "Coastal 2" }
+
+function merchantPartnerTab(flowYear: PartnerFlow[], latest: PartnerFlow | undefined, ready: boolean): TradePartnerTab {
+  const goods = [...MERCHANT_IMPORTS, "spun-thread" as const]
+  const lines: TradeGoodLine[] = goods.map((good) => {
+    const price = good === "spun-thread" ? THREAD_TON_PRICE : merchantAsk(good) ?? 0
+    const monthTons = latest?.merchant?.[good]
+    let yearOut = 0
+    let yearIn = 0
+    for (const month of flowYear) {
+      yearOut += month.merchant?.[good]?.out ?? 0
+      yearIn += month.merchant?.[good]?.in ?? 0
+    }
+    const selling = good !== "spun-thread"
+    return {
+      label: GOOD_LABEL[good],
+      base: dollars(price),
+      price: selling ? `Asks ${dollars(price)}` : `Pays ${dollars(price)}`,
+      appetite: selling ? "—" : "1 t",
+      selling: selling ? "1 t" : "—",
+      elasticity: "—",
+      out: tonsPair(monthTons?.out ?? 0, yearOut, ready),
+      inn: tonsPair(monthTons?.in ?? 0, yearIn, ready),
+    }
+  })
+  return {
+    id: "merchant",
+    title: "Foreign Merchant",
+    note: "July only. The market or the construction office may buy one ton. The merchant also buys up to 1 t of spun thread. Prices stay on this list.",
+    groups: [{ name: "Trading post", goods: lines }],
+  }
+}
+
+function coastalPartnerTabs(seed: string, flowYear: PartnerFlow[], latest: PartnerFlow | undefined, ready: boolean): TradePartnerTab[] {
+  const list = coastalQuotes()
+  return makeCoastalPartners(seed, GOODS, list).map((partner) => {
+    const groups = TRADE_GROUPS.map((group) => {
+      const lines: TradeGoodLine[] = []
+      for (const good of group.goods) {
+        const regional = list[good]
+        if (!regional) continue
+        const appetite = partner.appetite[good] ?? 0
+        const selling = partner.importAppetite[good] ?? 0
+        const elasticity = partner.elasticity[good] ?? 2
+        const base = Math.max(1, Math.round(regional.price * (1 + (partner.markup[good] ?? 0))))
+        const monthTons = latest?.[partner.edge]?.[good]
+        let yearOut = 0
+        let yearIn = 0
+        for (const month of flowYear) {
+          yearOut += month[partner.edge]?.[good]?.out ?? 0
+          yearIn += month[partner.edge]?.[good]?.in ?? 0
+        }
+        const prices: string[] = []
+        if (regional.export) prices.push(`Pays ${dollars(elasticityPrice(base, appetite, elasticity, monthTons?.out ?? 0, "export"))}`)
+        if (regional.import !== false) prices.push(`Asks ${dollars(elasticityPrice(base, selling, elasticity, monthTons?.in ?? 0, "import"))}`)
+        const tons = (value: number, open: boolean) => (open ? `${value.toLocaleString("en-US")} t` : "—")
+        lines.push({
+          label: GOOD_LABEL[good],
+          base: dollars(base),
+          price: prices.join(" · ") || "—",
+          appetite: tons(appetite, regional.export),
+          selling: tons(selling, regional.import !== false),
+          elasticity: elasticity.toLocaleString("en-US", { maximumFractionDigits: 1 }),
+          out: tonsPair(monthTons?.out ?? 0, yearOut, ready),
+          inn: tonsPair(monthTons?.in ?? 0, yearIn, ready),
+        })
+      }
+      return { name: group.name, goods: lines }
+    }).filter((group) => group.goods.length > 0)
+    return {
+      id: partner.edge,
+      title: COAST_NAME[partner.edge] ?? partner.edge,
+      note: `Appetite is twenty times the local amount. Sells ${partner.sells} and buys ${partner.buys}.`,
+      groups,
+    }
+  })
+}
+
 /** Town totals and one profile per open partner. The price includes this month's tons. */
 export function tradeReport(
   town: TownTrade,
@@ -583,6 +705,7 @@ export function tradeReport(
   book: RoadBook,
   terrain: Uint8Array,
   seed: string,
+  coastal = false,
 ): TradeView {
   const recorded = town.goodYear?.[GOODS[0]]?.length ?? 0
   const pending = recorded === 0 && (town.shipments.length > 0 || town.partnerFlow !== undefined)
@@ -617,18 +740,16 @@ export function tradeReport(
   const size = Math.round(Math.sqrt(terrain.length))
   const land = landEdges(terrain, size)
   const open = openEdges(structures, owned, book, terrain, size)
-  const post = postEdgeOf(structures, owned, terrain, size)
   const roads = new Set(roadEdges(structures, owned, book, terrain, size))
-  const partners = makePartners(seed, GOODS, WEST_EUROPE, open, post, roads)
+  const partners = makePartners(seed, GOODS, WEST_EUROPE, open, null, roads)
   const closed = land.filter((edge) => !open.includes(edge))
   const notes: string[] = []
-  if (open.length === 0 && land.length > 0) notes.push("No route is open. The first trading post opens the nearest dry side.")
+  if (open.length === 0 && land.length > 0) notes.push("No route is open. A finished caravan road opens a dry side.")
   else if (closed.length > 0) notes.push(edgeSentence(closed))
   if (ready && months < 12) notes.push(`${months} ${months === 1 ? "month" : "months"} on record.`)
   const tabs: TradePartnerTab[] = partners.map((partner) => {
-    const local = partner.edge === post && !roads.has(partner.edge)
     const role = `Sells ${partner.sells} and buys ${partner.buys}.`
-    const markup = local ? `No markup on the regional list. Appetites are the local amount until a road multiplies them by four. ${role}` : `Each good is marked up or down on its own. ${role}`
+    const markup = `Each good is marked up or down on its own. ${role}`
     const groups = TRADE_GROUPS.map((group) => {
       const lines: TradeGoodLine[] = []
       for (const good of group.goods) {
@@ -662,8 +783,10 @@ export function tradeReport(
       }
       return { name: group.name, goods: lines }
     }).filter((group) => group.goods.length > 0)
-    return { id: partner.edge, title: EDGE_NAME[partner.edge], note: markup, groups }
+    return { id: partner.edge, title: EDGE_NAME[partner.edge as MapEdge] ?? partner.edge, note: markup, groups }
   })
+  if (standingPost(structures)) tabs.push(merchantPartnerTab(flowYear, latest, ready))
+  if (coastal) tabs.push(...coastalPartnerTabs(seed, flowYear, latest, ready))
   return {
     bar: ready ? `${outMonth.outTons.toLocaleString("en-US")} t` : "—",
     described: ready ? `Trade. ${outMonth.outTons} tons exported and ${inMonth.inTons} tons imported this month.` : "Trade. No month has closed.",
@@ -679,9 +802,22 @@ export function tradeReport(
 
 export type ShipHouse = { structureId: number; out: number; in: number; staff: number }
 
-function openInbound(posts: readonly Holding[], shipping: ReadonlyMap<number, ShipHouse>, exported: Set<Good>, shipments: Shipment[]) {
+/** True in July, when the trading post may take an import. */
+let postsOpen = false
+
+function postCanCarry(structureId: number, good: Good): boolean {
+  if (routes.kindOf.get(structureId) !== "trading-post") return true
+  return postsOpen && postGood(good)
+}
+
+function openInbound(posts: readonly Holding[], shipping: ReadonlyMap<number, ShipHouse>, exported: Set<Good>, shipments: Shipment[], month: number) {
+  postsOpen = postShips(month)
   importSlots = posts.map((post) => ({ structureId: post.structureId, owner: post.owner }))
-  inboundRoom = new Map(posts.map((post) => [post.structureId, (shipping.get(post.structureId)?.in ?? 1) * TON]))
+  inboundRoom = new Map(posts.map((post) => {
+    const house = shipping.get(post.structureId)
+    const tons = house ? house.in : postsOpen ? 1 : 0
+    return [post.structureId, tons * TON]
+  }))
   exportedGoods = exported
   monthShipments = shipments
   monthImportBids = new Map()
@@ -691,6 +827,7 @@ function openInbound(posts: readonly Holding[], shipping: ReadonlyMap<number, Sh
 let monthImportBids = new Map<Good, number>()
 
 function closeInbound() {
+  postsOpen = false
   importSlots = []
   inboundRoom = new Map()
   importAllowance = new Map()
@@ -737,7 +874,7 @@ function freshImports(good: Good, buyer: number, prices: Record<Good, number>, r
   const laneRoom = desk?.live ? (desk.laneLeft(good, "import", prices[good] ?? 0, haulSpread(prices)) + desk.heldTons(good)) * TON : Number.POSITIVE_INFINITY
   for (const slot of importSlots) {
     const room = Math.min(wholeLots(roomAt(slot.structureId), WHOLESALE_MIN), wholeLots(reserved, WHOLESALE_MIN), wholeLots(laneRoom, WHOLESALE_MIN))
-    if (room < WHOLESALE_MIN || !traderOpen(buyer, slot.structureId)) continue
+    if (room < WHOLESALE_MIN || !traderOpen(buyer, slot.structureId) || !postCanCarry(slot.structureId, good)) continue
     offers.push({ structureId: slot.structureId, owner: slot.owner, price: ask.price, room, fee: ask.fee })
   }
   offers.sort((a, b) => a.price - b.price || a.structureId - b.structureId)
@@ -767,7 +904,7 @@ function payImport(wealth: Int32Array, buyer: number, offer: FreshImport, good: 
   for (const slice of slices ?? []) desk?.noteImport(slice.edge, good, slice.tons)
   const heldForeign = (slices ?? []).reduce((sum, slice) => sum + slice.price * slice.tons, 0)
   const foreignPaid = desk?.live ? heldForeign + (booked?.foreign ?? 0) : Math.round(((offer.price - offer.fee) * qty) / TON)
-  const perTon: { price: number; edge?: MapEdge }[] = []
+  const perTon: { price: number; edge?: PartnerEdge }[] = []
   for (const slice of slices ?? []) for (let n = 0; n < slice.tons; n++) perTon.push({ price: slice.price, edge: slice.edge })
   if (booked && rest > 0) {
     const each = Math.round(booked.foreign / rest)
@@ -825,13 +962,24 @@ function fuelGrain(structureId: number): number {
 }
 
 /** This month's minimum gap. $100 plus 0.3 t of grain at the posted grain price. */
-function haulSpread(prices: Partial<Record<Good, number>> | undefined): number {
+export function haulSpread(prices: Partial<Record<Good, number>> | undefined): number {
   const grain = prices?.grain ?? WEST_EUROPE.grain?.price ?? PRICE_FLOOR
   return HAUL_TOLL + Math.round(HAUL_GRAIN * grain)
 }
 
 /** This month's partners. Idle when no route is open, and every foreign read then stays on the regional list. */
 let desk: TradeDesk | null = null
+/** Coastal 1 and Coastal 2. Idle until a wharf owns a cog. Land wagons do not book this desk. */
+let coast: TradeDesk | null = null
+
+/** Land lists, with beer, cheese, and wax open both ways and wax priced at $700. */
+function coastalQuotes(): Record<Good, Quote | null> {
+  const list = { ...WEST_EUROPE }
+  list.wax = { price: 700, export: true, import: true }
+  if (list.beer) list.beer = { price: list.beer.price, export: true, import: true }
+  if (list.cheese) list.cheese = { price: list.cheese.price, export: true, import: true }
+  return list
+}
 
 function bindDesk(
   seed: string,
@@ -840,12 +988,25 @@ function bindDesk(
   book: RoadBook,
   terrain: Uint8Array,
   prior: PartnerFlow | undefined,
+  coastalOpen = false,
 ) {
   desk = bindPartners(seed, GOODS, WEST_EUROPE, structures, owned, book, terrain, prior)
+  coast = coastalOpen ? bindCoastal(seed, GOODS, coastalQuotes(), prior) : null
 }
+
+let merchantFlow: PartnerFlow | undefined
 
 function clearDesk() {
   desk = null
+  coast = null
+  merchantFlow = undefined
+}
+
+function joinedFlow(): PartnerFlow | undefined {
+  const land = desk?.live ? desk.flow() : undefined
+  const sea = coast?.live ? coast.flow() : undefined
+  if (!land && !sea && !merchantFlow) return undefined
+  return { ...(land ?? {}), ...(sea ?? {}), ...(merchantFlow ?? {}) }
 }
 
 /** The partner price for this lane. With no open route, the regional list. */
@@ -861,7 +1022,7 @@ function foreignLane(good: Good, lane: "list" | "bid" | "ask"): number | null {
 }
 
 /** One export ton, on the best open partner that still clears the haul. */
-function claimExport(good: Good, town: number, haul: number): { price: number; edge?: MapEdge } | null {
+function claimExport(good: Good, town: number, haul: number): { price: number; edge?: PartnerEdge } | null {
   const regional = WEST_EUROPE[good]
   if (!regional?.export) return null
   if (!desk?.live) {
@@ -1055,7 +1216,19 @@ export function tradeLines(
   terrain: Uint8Array = new Uint8Array(),
   seed = "",
 ): PropertyLine[] {
-  const trading = structure.kind === "trading-post" || (structure.kind === "caravan-house" && caravanOpen)
+  if (structure.kind === "trading-post") {
+    if (structure.pending || structure.removing) return []
+    const shipped = town.shipments.filter((item) => item.postId === structure.id)
+    const lines: PropertyLine[] = [
+      { label: "Trade", value: "July only, with the Foreign Merchant" },
+      { label: "Import", value: "1 t of salt, leather, textiles, clothing, shoes, iron parts, or iron tools" },
+      { label: "Fee", value: "$100 on the regional price" },
+      { label: "Thread", value: "Up to 1 t from farmers, $120 per 0.1 t" },
+    ]
+    if (shipped.length > 0) lines.push({ label: "Shipped", value: shippedText(shipped) })
+    return lines
+  }
+  const trading = structure.kind === "caravan-house" && caravanOpen
   if (!trading || structure.pending) return []
   const row = holdings.rows.find((item) => item.structureId === structure.id)
   if (!row || row.owner < 0) return []
@@ -1111,7 +1284,7 @@ function shippedText(shipped: readonly Shipment[]): string {
   const totals = new Map<string, number>()
   for (const item of shipped) {
     const key = `${item.way}:${item.good}`
-    totals.set(key, (totals.get(key) ?? 0) + 1)
+    totals.set(key, (totals.get(key) ?? 0) + (item.tons ?? 1))
   }
   return [...totals.entries()]
     .map(([key, tons]) => {
@@ -1145,7 +1318,8 @@ export function townPriceRows(
 ): { label: string; value: string; note?: string; sub?: string }[] {
   const stock = totalStock(farms, town)
   const ownedIds = new Set(holdings.rows.filter((row) => row.owner >= 0).map((row) => row.structureId))
-  bindDesk(seed, structures, ownedIds, roadBook, terrain, town.partnerFlow)
+  const coastalOpen = shipHouses.some((house) => structures.some((structure) => structure.id === house.structureId && structure.kind === "wharf"))
+  bindDesk(seed, structures, ownedIds, roadBook, terrain, town.partnerFlow, coastalOpen)
   const owned = new Map(holdings.rows.filter((row) => row.owner >= 0).map((row) => [row.structureId, row]))
   const yearLows = lows.length > 0 ? lows : Array.from({ length: 12 }, () => low)
   const plan = people
@@ -1155,7 +1329,7 @@ export function townPriceRows(
   if (people && plan) installCloset(people, plan.headOf, plan.rank)
   bindRoutes(structures, ownedIds)
   const marketIds = retailShelves(structures, owned)
-  const postCount = tradeSlots(structures, owned, shipHouses)
+  const room = shipRoom(structures, owned, shipHouses)
   const measure = (marks?: Record<Good, number>) =>
     monthlyUse(structures, people, low, ownedIds, terrain, feature, {
       farms,
@@ -1191,8 +1365,11 @@ export function townPriceRows(
       targets,
       priorPrices: town.prices,
       priorRelease,
-      outSlots: postCount,
-      inSlots: tradeInbound(structures, owned, shipHouses),
+      caravanOut: room.caravanOut,
+      caravanIn: room.caravanIn,
+      posts: room.posts,
+      coastalOut: room.coastalOut,
+      coastalIn: room.coastalIn,
       includePool: openingPool,
       use: measure(quote),
       structures,
@@ -1305,6 +1482,214 @@ export function householdSupplyBill(
   return Math.round(board * family.scale + fuel + floor * (price("clothing") + price("shoes")))
 }
 
+/** A whole ton from town sellers when their price beats the abroad price. */
+function buyTownTon(
+  farms: Farms,
+  stock: Record<Good, number>,
+  stockOwner: Partial<Record<Good, number>>,
+  stockAsk: Partial<Record<Good, number>>,
+  wealth: Int32Array,
+  owner: number,
+  good: Good,
+  hundredths: number,
+  prices: Record<Good, number>,
+  targets: Map<number, Record<Good, number>>,
+  marketIds: number[],
+  abroad: number | null,
+): number {
+  const town = prices[good]
+  if (abroad !== null && town !== undefined && town > abroad) return 0
+  const bought = buyGoods(farms, stock, stockOwner, stockAsk, wealth, owner, good, hundredths, prices, targets, marketIds, buyerDeal(farms, owner), "ton")
+  return bought.taken
+}
+
+function payForeign(wealth: Int32Array, owner: number, dollars: number): boolean {
+  if (owner < 0 || owner >= wealth.length || dollars <= 0) return false
+  if ((wealth[owner] ?? 0) < dollars) return false
+  credit(wealth, owner, -dollars)
+  return true
+}
+
+/**
+ * Buys the cog and the first stores, then sails. Store tons are ordinary imports
+ * once the ship can leave. A direct foreign buy is only the backup that restocks
+ * fuel when the ship can no longer sail.
+ */
+function sailWharves(
+  houses: readonly WharfHouse[],
+  farms: Farms,
+  stock: Record<Good, number>,
+  stockOwner: Partial<Record<Good, number>>,
+  stockAsk: Partial<Record<Good, number>>,
+  wealth: Int32Array,
+  prices: Record<Good, number>,
+  targets: Map<number, Record<Good, number>>,
+  marketIds: number[],
+  structures: readonly Structure[],
+  owned: Map<number, Holding>,
+  shipments: Shipment[],
+  imported: Set<Good>,
+  exported: Set<Good>,
+  month: number,
+  year: number,
+  seed: string,
+): WharfHouse[] {
+  const next = houses.map((house) => ({ ...house, needs: house.needs.map((need) => ({ ...need })), crew: [...house.crew], mate: house.mate ? { ...house.mate } : null }))
+  const includePool = marketIds.length === 0
+  for (const house of next) {
+    const holding = owned.get(house.structureId)
+    const owner = holding?.owner ?? -1
+    const row = farms.rows.find((item) => item.structureId === house.structureId)
+    if (!row || owner < 0) continue
+    const store = row.store
+    if (!house.cog && payForeign(wealth, owner, COG_PRICE)) house.cog = true
+    if (house.cog) {
+      for (const item of house.needs) {
+        if (item.hundredths <= 0) continue
+        const taken = buyTownTon(farms, stock, stockOwner, stockAsk, wealth, owner, item.good, item.hundredths, prices, targets, marketIds, basePrice(item.good))
+        let left = item.hundredths - taken
+        const base = basePrice(item.good)
+        if (left > 0 && base !== null) {
+          const cost = Math.round((base * left) / TON)
+          if (payForeign(wealth, owner, cost)) left = 0
+        }
+        item.hundredths = Math.max(0, left)
+      }
+      if (!house.stocked) {
+        const structure = structures.find((item) => item.id === house.structureId)
+        const stores = structure ? openingBill(new Uint8Array(), new Uint8Array(), structure.tiles).stores : []
+        for (const item of stores) {
+          const taken = buyTownTon(farms, stock, stockOwner, stockAsk, wealth, owner, item.good, item.hundredths, prices, targets, marketIds, basePrice(item.good))
+          store[item.good] = (store[item.good] ?? 0) + taken
+          let left = item.hundredths - taken
+          const base = basePrice(item.good)
+          if (left > 0 && base !== null) {
+            const cost = Math.round((base * left) / TON)
+            if (payForeign(wealth, owner, cost)) {
+              store[item.good] = (store[item.good] ?? 0) + left
+              left = 0
+            }
+          }
+        }
+        house.stocked = true
+      }
+    }
+    if (month === 0 && house.cog) {
+      for (const draw of januaryDraw(house.structureId, year, seed)) {
+        store[draw.good] = Math.max(0, (store[draw.good] ?? 0) - Math.min(store[draw.good] ?? 0, draw.hundredths))
+      }
+    }
+    if (!canSail(house) || !coast?.live) continue
+    const meat = curedChoice(prices)
+    const landTon = (good: Good, abroad: number | null) => {
+      const taken = buyTownTon(farms, stock, stockOwner, stockAsk, wealth, owner, good, TON, prices, targets, marketIds, abroad)
+      if (taken <= 0) return false
+      store[good] = (store[good] ?? 0) + taken
+      return true
+    }
+    if (!fuelReady(store)) {
+      for (const gap of fuelGaps(store)) {
+        const good = gap === "cured-fish" ? meat : gap
+        const ask = coast.price(good, "ask")
+        const abroad = ask === null ? null : ask + COASTAL_FEE
+        if (landTon(good, abroad)) continue
+        if (abroad === null) continue
+        if (payForeign(wealth, owner, abroad)) store[good] = (store[good] ?? 0) + TON
+      }
+    }
+    if (!fuelReady(store)) continue
+    let inbound = WHARF_WAY
+    let outbound = WHARF_WAY
+    let moved = 0
+    for (const want of restockWants(store)) {
+      if (inbound <= 0) break
+      const good = want === "cured-fish" ? meat : want
+      const ask = coast.price(good, "ask")
+      const abroad = ask === null ? null : ask + COASTAL_FEE
+      if (landTon(good, abroad)) continue
+      if (ask === null || abroad === null) continue
+      if ((wealth[owner] ?? 0) < abroad) continue
+      const booked = coast.bookImport(good, 1, ask + COASTAL_FEE, COASTAL_FEE)
+      if (!booked) continue
+      if (!payForeign(wealth, owner, booked.foreign + COASTAL_FEE)) continue
+      store[good] = (store[good] ?? 0) + TON
+      shipments.push({ postId: house.structureId, good, way: "import", dollars: prices[good] ?? abroad, foreign: booked.foreign / 1, edge: booked.edge })
+      imported.add(good)
+      inbound -= 1
+      moved += 1
+    }
+    const missed = new Set<Good>()
+    while (outbound > 0) {
+      let best: { good: Good; spread: number } | null = null
+      for (const good of GOODS) {
+        if (missed.has(good) || imported.has(good)) continue
+        const bid = coast.price(good, "bid")
+        if (bid === null) continue
+        const spread = bid - (prices[good] ?? 0)
+        if (spread < COASTAL_FEE) continue
+        if (Math.floor(exportable(farms, stock, targets, good, includePool) / TON) < 1) continue
+        if (!best || spread > best.spread) best = { good, spread }
+      }
+      if (!best) break
+      const sellers = exportSellers(farms, targets, best.good, house.structureId)
+      const seller = sellers.find((item) => (item.store[best.good] ?? 0) >= TON)
+      if (!seller) {
+        missed.add(best.good)
+        continue
+      }
+      const town = prices[best.good] ?? 0
+      const lane = coast.bookExport(best.good, town, COASTAL_FEE)
+      if (!lane) {
+        missed.add(best.good)
+        continue
+      }
+      seller.store[best.good] = (seller.store[best.good] ?? 0) - TON
+      credit(wealth, seller.owner, town)
+      credit(wealth, owner, lane.price - town - COASTAL_FEE)
+      noteLedger(best.good, TON, town, "sold")
+      shipments.push({ postId: house.structureId, good: best.good, way: "export", dollars: town, foreign: lane.price, edge: lane.edge })
+      exported.add(best.good)
+      outbound -= 1
+      moved += 1
+    }
+    while (inbound > 0) {
+      let best: { good: Good; spread: number; ask: number } | null = null
+      for (const good of GOODS) {
+        if (imported.has(good)) continue
+        const ask = coast.price(good, "ask")
+        if (ask === null) continue
+        const spread = (prices[good] ?? 0) - ask
+        if (spread < COASTAL_FEE) continue
+        const holder = stockOwner[good]
+        if ((stock[good] ?? 0) > 0 && holder !== undefined && holder !== owner) continue
+        if (!best || spread > best.spread) best = { good, spread, ask }
+      }
+      if (!best) break
+      const cost = best.ask + COASTAL_FEE
+      if ((wealth[owner] ?? 0) < cost) break
+      const lane = coast.bookImport(best.good, 1, cost, COASTAL_FEE)
+      if (!lane) break
+      if (!payForeign(wealth, owner, lane.foreign + COASTAL_FEE)) break
+      stock[best.good] = (stock[best.good] ?? 0) + TON
+      stockOwner[best.good] = owner
+      shipments.push({ postId: house.structureId, good: best.good, way: "import", dollars: prices[best.good] ?? cost, foreign: lane.foreign, edge: lane.edge })
+      imported.add(best.good)
+      inbound -= 1
+      moved += 1
+    }
+    if (moved > 0) burnFuel(store)
+  }
+  return next
+}
+
+function curedChoice(prices: Record<Good, number>): Good {
+  const fishAsk = coast?.live ? coast.price("cured-fish", "ask") : null
+  const meatAsk = coast?.live ? coast.price("cured-meat", "ask") : null
+  const fish = Math.min(prices["cured-fish"] ?? Number.POSITIVE_INFINITY, fishAsk === null ? Number.POSITIVE_INFINITY : fishAsk + COASTAL_FEE)
+  const meat = Math.min(prices["cured-meat"] ?? Number.POSITIVE_INFINITY, meatAsk === null ? Number.POSITIVE_INFINITY : meatAsk + COASTAL_FEE)
+  return meat < fish ? "cured-meat" : "cured-fish"
+}
+
 /**
  * Each post ships one ton of whatever high-score good it rolls, so the same good can
  * leave more than once. A good that left is not imported in the same month. An import
@@ -1336,7 +1721,9 @@ export function tradeMonth(
   foundedYear = year,
   retailRanks: readonly { id: RetailSpecialty; profit: number | null }[] = [],
   adultCost = 0,
-): { people: People; farms: Farms; town: TownTrade; toTreasury: number; resourceSpent: number; resourceReceived: number; bought: { structureId: number; good: Good; taken: number }[] } {
+  wharves: readonly WharfHouse[] = [],
+  caravanHouses: readonly CaravanHouse[] = [],
+): { people: People; farms: Farms; town: TownTrade; toTreasury: number; resourceSpent: number; resourceReceived: number; bought: { structureId: number; good: Good; taken: number }[]; wharves: WharfHouse[] } {
   const wealth = new Int32Array(people.wealth)
   const starving = new Uint8Array(people.age.length)
   const starveDue = new Uint16Array(people.age.length)
@@ -1366,7 +1753,7 @@ export function tradeMonth(
     surplus: row.surplus ? { ...row.surplus } : undefined,
   }))
   for (const row of rows) for (const good of GOODS) if (!Number.isFinite(row.store[good])) row.store[good] = 0
-  const nextFarms: Farms = { rows }
+  const nextFarms: Farms = { ...farms, rows }
   const stock = { ...town.stock }
   const stockOwner = { ...town.stockOwner }
   const stockAsk = { ...(town.stockAsk ?? {}) }
@@ -1380,18 +1767,18 @@ export function tradeMonth(
   const posts = structures
     .filter((structure) => {
       if (structure.pending || structure.removing || !owned.has(structure.id)) return false
-      if (structure.kind === "trading-post") return true
       return structure.kind === "caravan-house" && shipping.has(structure.id)
     })
     .map((structure) => owned.get(structure.id) as Holding)
     .sort((a, b) => a.structureId - b.structureId)
-  const slots = tradeSlots(structures, owned, shipHouses)
+  const room = shipRoom(structures, owned, shipHouses)
 
   const shipments: Shipment[] = []
   const exported = new Set<Good>()
-  openInbound(posts, shipping, exported, shipments)
+  openInbound(posts, shipping, exported, shipments, month)
   const ownedIds = new Set(owned.keys())
-  bindDesk(seed, structures, ownedIds, roadBook, terrain, town.partnerFlow)
+  merchantFlow = undefined
+  bindDesk(seed, structures, ownedIds, roadBook, terrain, town.partnerFlow, wharves.some((house) => house.cog))
   const targets = stockTargets(people, structures, owned, yearLows, terrain, feature, nextFarms, town.prices, protein, closedShops)
   installCloset(people, protein.headOf, protein.rank)
   const census = buildCensus(people, protein.headOf, protein.rank, protein.orders)
@@ -1415,7 +1802,7 @@ export function tradeMonth(
   cottageCraft(nextFarms, structures, owned, wealth, town.prices, targets, seed, year, month)
   spinThread(nextFarms, structures, owned, people, census, wealth, town.prices, targets, seed, year, month)
   const fed = feedHouseholds(people, structures, owned, nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, terrain, feature, seed, year, month, protein.orders, census, woodYear, starving, starveDue, farmHeads, foundedYear)
-  let haulTons = town.shipments.length
+  let haulTons = town.shipments.filter((item) => item.edge !== "merchant").length
   const tradeContext = (): UseContext => ({
     farms: nextFarms,
     prices: town.prices,
@@ -1464,6 +1851,7 @@ export function tradeMonth(
     for (const post of posts) {
       const house = shipping.get(post.structureId)
       feedPost(post, nextFarms, stock, stockOwner, town.prices, year, seed, house ? 0.1 : 0.05, house != null)
+      if (house) keepCaravanTools(post, nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, marketIds)
     }
     feedFarms(structures, owned, nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, marketIds, terrain, feature, year, seed)
     feedShops(structures, owned, nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, marketIds, year, seed, closedShops)
@@ -1473,7 +1861,7 @@ export function tradeMonth(
     feedCaravanBarrels(post, nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, marketIds, year, month, seed)
   }
   feedBrewerBarrels(structures, owned, nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, marketIds, year, month, seed, closedShops)
-  feedTraderLivestock(structures, owned, nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, marketIds, year, month, seed)
+  feedTraderLivestock(structures, owned, nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, marketIds, year, month, seed, new Set(posts.map((post) => post.structureId)))
   const priorRelease = {} as Record<Good, number>
   for (const good of GOODS) priorRelease[good] = sellableLocal(nextFarms, targets, good) / TON
   const prices = { ...town.prices }
@@ -1492,8 +1880,11 @@ export function tradeMonth(
     targets,
     priorPrices: town.prices,
     priorRelease,
-    outSlots: slots,
-    inSlots: tradeInbound(structures, owned, shipHouses),
+    caravanOut: room.caravanOut,
+    caravanIn: room.caravanIn,
+    posts: room.posts,
+    coastalOut: room.coastalOut,
+    coastalIn: room.coastalIn,
     includePool: marketIds.length === 0,
     use,
     structures,
@@ -1505,8 +1896,10 @@ export function tradeMonth(
   })
   runShops(structures, owned, nextFarms, stock, stockOwner, stockAsk, wealth, prices, targets, marketIds, month, shopMarks, closedShops)
   restock(nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, marketIds, protein.orders, protein.headOf)
-  const openNeeds = familyNeeds.map((need) => ({ ...need }))
+  const caravanIds = new Set(structures.filter((structure) => structure.kind === "caravan-house").map((structure) => structure.id))
+  const openNeeds = familyNeeds.filter((need) => !caravanIds.has(need.structureId)).map((need) => ({ ...need }))
   const bought: { structureId: number; good: Good; taken: number }[] = []
+  bought.push(...buyCaravanOpening(caravanHouses, structures, owned, nextFarms, stock, stockOwner, stockAsk, wealth, town.prices, targets, roadBook, terrain))
   const buySites = (finish: boolean) => {
     for (const need of openNeeds) {
       if (need.hundredths <= 0) continue
@@ -1547,8 +1940,10 @@ export function tradeMonth(
   }
 
   const imported = new Set(shipments.filter((item) => item.way === "import").map((item) => item.good))
+  runMerchant(structures, nextFarms, wealth, targets, staffedOffices, shipments, imported, exported, month)
   for (const post of posts) {
-    const cap = shipping.get(post.structureId)?.out ?? 1
+    const house = shipping.get(post.structureId)
+    const cap = house ? house.out : 0
     const rng = mulberry32(hashSeed(`${seed}:export:${post.structureId}:${year}:${month}`))
     const includePool = marketIds.length === 0
     const missedTown = new Set<Good>()
@@ -1589,8 +1984,11 @@ export function tradeMonth(
     }
   }
 
+  const landShipments = shipments.filter((item) => item.edge !== "merchant").length
+  const sailedWharves = sailWharves(wharves, nextFarms, stock, stockOwner, stockAsk, wealth, prices, targets, marketIds, structures, owned, shipments, imported, exported, month, year, seed)
+
   const priorHaul = haulTons
-  haulTons = shipments.length
+  haulTons = landShipments
   use.grain += HAUL_GRAIN * (haulTons - priorHaul)
 
   const dealt = rollWorkshopYear(town.bought, town.sold, town.surplus, use, nextFarms, targets, month)
@@ -1607,8 +2005,11 @@ export function tradeMonth(
     targets,
     priorPrices: town.prices,
     priorRelease,
-    outSlots: slots,
-    inSlots: tradeInbound(structures, owned, shipHouses),
+    caravanOut: room.caravanOut,
+    caravanIn: room.caravanIn,
+    posts: room.posts,
+    coastalOut: room.coastalOut,
+    coastalIn: room.coastalIn,
     includePool: marketIds.length === 0,
     use,
     structures,
@@ -1626,7 +2027,7 @@ export function tradeMonth(
   const resourceSpent = stateSpent
   const resourceReceived = stateTill
   const toTreasury = resourceReceived - resourceSpent
-  const tradeBooks = rollTradeBooks(town, shipments, desk?.live ? desk.flow() : undefined)
+  const tradeBooks = rollTradeBooks(town, shipments, joinedFlow())
   clearDesk()
   books = null
   idleWoodOffices = new Set()
@@ -1667,29 +2068,29 @@ export function tradeMonth(
     resourceSpent,
     resourceReceived,
     bought,
+    wharves: sailedWharves,
   }
 }
 
-function tradeInbound(structures: readonly Structure[], owned: Map<number, Holding>, houses: readonly ShipHouse[]): number {
-  const extra = new Map(houses.map((house) => [house.structureId, house.in]))
-  let slots = 0
+function shipRoom(structures: readonly Structure[], owned: Map<number, Holding>, houses: readonly ShipHouse[]): { posts: number; caravanOut: number; caravanIn: number; coastalOut: number; coastalIn: number } {
+  const extraOut = new Map(houses.map((house) => [house.structureId, house.out]))
+  const extraIn = new Map(houses.map((house) => [house.structureId, house.in]))
+  let posts = 0
+  let caravanOut = 0
+  let caravanIn = 0
+  let coastalOut = 0
+  let coastalIn = 0
   for (const structure of structures) {
     if (structure.pending || structure.removing || !owned.has(structure.id)) continue
-    if (structure.kind === "trading-post") slots += 1
-    else if (structure.kind === "caravan-house") slots += extra.get(structure.id) ?? 0
+    if (structure.kind === "caravan-house") {
+      caravanOut += extraOut.get(structure.id) ?? 0
+      caravanIn += extraIn.get(structure.id) ?? 0
+    } else if (structure.kind === "wharf") {
+      coastalOut += extraOut.get(structure.id) ?? 0
+      coastalIn += extraIn.get(structure.id) ?? 0
+    }
   }
-  return slots
-}
-
-function tradeSlots(structures: readonly Structure[], owned: Map<number, Holding>, houses: readonly ShipHouse[]): number {
-  const extra = new Map(houses.map((house) => [house.structureId, house.out]))
-  let slots = 0
-  for (const structure of structures) {
-    if (structure.pending || structure.removing || !owned.has(structure.id)) continue
-    if (structure.kind === "trading-post") slots += 1
-    else if (structure.kind === "caravan-house") slots += extra.get(structure.id) ?? 0
-  }
-  return slots
+  return { posts, caravanOut, caravanIn, coastalOut, coastalIn }
 }
 
 /** A tenth of the gap, rounded to the dollar. A step that would round to zero finishes the trip. */
@@ -1937,8 +2338,12 @@ type ProfitQuote = {
   targets: Map<number, Record<Good, number>>
   priorPrices: Record<Good, number>
   priorRelease: Record<Good, number>
-  outSlots: number
-  inSlots: number
+  caravanOut: number
+  caravanIn: number
+  posts: number
+  /** Tons the cogs can carry this month. A quiet cog is not multiplied by twelve. */
+  coastalOut?: number
+  coastalIn?: number
   includePool: boolean
   use: Record<Good, number>
   structures: readonly Structure[]
@@ -2029,42 +2434,135 @@ function yearTons(good: Good): number {
   return YEAR_OUTPUT[good]?.tons ?? 0
 }
 
+type LanePools = { caravan: number; post: number }
+
+function monthPools(context: ProfitQuote, way: "export" | "import"): LanePools {
+  return {
+    caravan: way === "export" ? context.caravanOut : context.caravanIn,
+    post: postShips(context.month) ? context.posts : 0,
+  }
+}
+
+function yearPools(context: ProfitQuote, way: "export" | "import"): LanePools {
+  return {
+    caravan: (way === "export" ? context.caravanOut : context.caravanIn) * 12,
+    post: context.posts * 2,
+  }
+}
+
+function poolRoom(good: Good, pools: LanePools): number {
+  return pools.caravan + (postGood(good) ? pools.post : 0)
+}
+
+/** Processed foods and manufactured goods take a post ton before a caravan ton. Raw goods use only the caravan. */
+function takePool(good: Good, tons: number, pools: LanePools): number {
+  let left = Math.max(0, tons)
+  let taken = 0
+  if (postGood(good) && pools.post > 0 && left > 0) {
+    const take = Math.min(left, pools.post)
+    pools.post -= take
+    left -= take
+    taken += take
+  }
+  if (left > 0 && pools.caravan > 0) {
+    const take = Math.min(left, pools.caravan)
+    pools.caravan -= take
+    taken += take
+  }
+  return taken
+}
+
+function coastalRoom(context: ProfitQuote, way: "export" | "import", yearly: boolean): number {
+  const month = way === "export" ? context.coastalOut ?? 0 : context.coastalIn ?? 0
+  return yearly ? month * 12 : month
+}
+
+/** Tons the cogs would clear on Coastal 1 and Coastal 2. The fee is $10, and the land wagons do not share this room. */
+function coastalExportTons(good: Good, price: number, context: ProfitQuote, releasable: number, yearly: boolean): number {
+  const foreign = coast?.live ? coast.price(good, "bid") : null
+  const room = coastalRoom(context, "export", yearly)
+  const sea = coast
+  if (!sea?.live || foreign === null || foreign <= 0 || releasable <= 0 || room <= 0 || foreign - price < COASTAL_FEE) return 0
+  const span = yearly ? 12 : 1
+  const capTons = (item: Good, tons: number) => Math.min(tons, sea.appetite(item, "export") * span)
+  const ranked: { good: Good; spread: number; tons: number; self: boolean }[] = [{ good, spread: foreign - price, tons: capTons(good, releasable), self: true }]
+  for (const other of GOODS) {
+    if (other === good) continue
+    const quote = sea.price(other, "bid")
+    if (quote === null || quote <= 0) continue
+    const spread = quote - (context.priorPrices[other] ?? 0)
+    const tons = capTons(other, context.priorRelease[other] ?? 0)
+    if (spread < COASTAL_FEE || tons <= 0) continue
+    ranked.push({ good: other, spread, tons, self: false })
+  }
+  ranked.sort((a, b) => b.spread - a.spread || Number(a.self) - Number(b.self))
+  let left = room
+  let won = 0
+  for (const row of ranked) {
+    if (left <= 0) break
+    const take = Math.min(left, row.tons)
+    left -= take
+    if (row.self) won = take
+  }
+  return won
+}
+
+function coastalImportTons(good: Good, price: number, context: ProfitQuote, yearly: boolean): number {
+  const foreign = coast?.live ? coast.price(good, "ask") : null
+  const room = coastalRoom(context, "import", yearly)
+  const sea = coast
+  if (!sea?.live || foreign === null || room <= 0 || price < foreign + COASTAL_FEE) return 0
+  const span = yearly ? 12 : 1
+  const capTons = (item: Good, tons: number) => Math.min(tons, sea.appetite(item, "import") * span)
+  const ranked: { good: Good; spread: number; tons: number; self: boolean }[] = [{ good, spread: price - foreign, tons: capTons(good, room), self: true }]
+  for (const other of GOODS) {
+    if (other === good) continue
+    const quote = sea.price(other, "ask")
+    if (quote === null) continue
+    const spread = (context.priorPrices[other] ?? 0) - quote
+    if (spread < COASTAL_FEE) continue
+    ranked.push({ good: other, spread, tons: capTons(other, room), self: false })
+  }
+  ranked.sort((a, b) => b.spread - a.spread || Number(a.self) - Number(b.self))
+  let left = room
+  let won = 0
+  for (const row of ranked) {
+    if (left <= 0) break
+    const take = Math.min(left, row.tons)
+    left -= take
+    if (row.self) won = take
+  }
+  return won
+}
+
 /**
- * Export tons this price would have won last month. Rivals keep last month's price and releasable pile.
+ * Export tons this price would have won across a year. Rivals keep last month's price and releasable pile.
  * A wider dollar spread loads first. A tie leaves the rival ahead, so this good must beat that spread by a dollar.
- * Slack slots give every qualifier its releasable tons. The logit is only used when a wagon actually loads.
+ * Caravan tons are the monthly load times twelve. Each post adds two tons of processed food or manufactured goods.
  */
-function exportTons(
-  good: Good,
-  price: number,
-  priorPrices: Record<Good, number>,
-  priorRelease: Record<Good, number>,
-  outSlots: number,
-  releasable: number,
-): number {
+function exportTons(good: Good, price: number, context: ProfitQuote, releasable: number): number {
   const foreign = foreignLane(good, "bid")
-  if (foreign === null || foreign <= 0 || releasable <= 0 || foreign - price < haulSpread(priorPrices)) return 0
+  const pools = yearPools(context, "export")
+  if (foreign === null || foreign <= 0 || releasable <= 0 || poolRoom(good, pools) <= 0 || foreign - price < haulSpread(context.priorPrices)) return coastalExportTons(good, price, context, releasable, true)
   const capTons = (item: Good, tons: number) => (desk?.live ? Math.min(tons, desk.appetite(item, "export") * 12) : tons)
-  const ranked: { spread: number; tons: number; self: boolean }[] = [{ spread: foreign - price, tons: capTons(good, releasable), self: true }]
+  const ranked: { good: Good; spread: number; tons: number; self: boolean }[] = [{ good, spread: foreign - price, tons: capTons(good, releasable), self: true }]
   for (const other of GOODS) {
     if (other === good) continue
     const quote = foreignLane(other, "bid")
     if (quote === null || quote <= 0) continue
-    const spread = quote - (priorPrices[other] ?? 0)
-    const tons = capTons(other, priorRelease[other] ?? 0)
-    if (spread < haulSpread(priorPrices) || tons <= 0) continue
-    ranked.push({ spread, tons, self: false })
+    const spread = quote - (context.priorPrices[other] ?? 0)
+    const tons = capTons(other, context.priorRelease[other] ?? 0)
+    if (spread < haulSpread(context.priorPrices) || tons <= 0) continue
+    ranked.push({ good: other, spread, tons, self: false })
   }
   ranked.sort((a, b) => b.spread - a.spread || Number(a.self) - Number(b.self))
-  let slots = outSlots * 12
   let won = 0
   for (const row of ranked) {
-    if (slots <= 0) break
-    const take = Math.min(row.tons, slots)
+    if (pools.caravan <= 0 && pools.post <= 0) break
+    const take = takePool(row.good, row.tons, pools)
     if (row.self) won = take
-    slots -= take
   }
-  return won
+  return won + coastalExportTons(good, price, context, releasable, true)
 }
 
 function payStep(tons: number, score: number, lot: number, share: number, retail: boolean, comfort = false): PayStep | null {
@@ -2158,7 +2656,6 @@ function paySteps(good: Good, context: ProfitQuote): PayStep[] {
       const step = payStep(0.05, score, 1, share, false)
       if (step) steps.push(step)
     }
-    if (structure.kind === "trading-post" && (good === "leather" || good === "iron-tools")) pushElastic(steps, good, 0.05, score, 0.1, share, true)
     if (structure.kind === "caravan-house" && context.caravanStaff?.has(structure.id)) {
       if (good === "leather" || good === "iron-tools") pushElastic(steps, good, 0.1, score, 0.1, share, true)
       else {
@@ -2190,7 +2687,7 @@ function addTradeBreaks(good: Good, context: ProfitQuote, floor: number, cap: nu
     }
   }
   const askPrice = foreignLane(good, "ask")
-  if (askPrice !== null && context.inSlots > 0) {
+  if (askPrice !== null && poolRoom(good, yearPools(context, "import")) > 0) {
     const ask = askPrice + haulSpread(context.priorPrices)
     if (ask >= floor && ask <= cap) candidates.add(ask)
     for (const other of GOODS) {
@@ -2217,7 +2714,7 @@ function quoteFloor(good: Good, cost: number, prices: Partial<Record<Good, numbe
  * Town quote for one processed good. Every dollar from the floor to the cap is in play.
  * Profit rises with the price while the tons stay put, so each plateau is scored at its top dollar:
  * a household walk-away, the dollar that still beats a rival's export spread, and the foreign price minus this month's haul cost.
- * Export tons are a rank fill of last month's slots. Imports are last month's inbound slots at the price each one implies, repeated across the year.
+ * Export tons are a rank fill of a year of caravan loads, plus two post tons for a processed food or manufactured good. Imports use that same yearly room.
  */
 function profitClearing(good: Good, context: ProfitQuote): number {
   const cap = searchCap(good)
@@ -2245,9 +2742,9 @@ function profitClearing(good: Good, context: ProfitQuote): number {
     let elastic = 0
     for (const step of steps) if (price <= step.ceiling) elastic += step.tons
     const domestic = elastic + block
-    const imports = Math.min(domestic, importSupply(good, price, context) * 12)
+    const imports = Math.min(domestic, importYearSupply(good, price, context))
     const releasable = Math.max(0, supply - Math.max(0, domestic - imports))
-    const exports = exportTons(good, price, context.priorPrices, context.priorRelease, context.outSlots, releasable)
+    const exports = exportTons(good, price, context, releasable)
     const profit = Math.min((Math.max(0, domestic - imports) + exports) / makers, room) * (price - cost)
     if (profit > bestProfit || (profit === bestProfit && profit > 0 && price > best)) {
       bestProfit = profit
@@ -2297,9 +2794,9 @@ function firmDemand(good: Good, price: number, steps: readonly PayStep[], block:
   const makers = Math.max(1, firmMakers(good, context).length)
   const made = good === "beer" ? BEER_YEAR_OUTPUT : yearTons(good)
   const supply = (context.priorRelease[good] ?? 0) + made * makers
-  const imports = Math.min(domestic, importSupply(good, price, context) * 12)
+  const imports = Math.min(domestic, importYearSupply(good, price, context))
   const releasable = Math.max(0, supply - Math.max(0, domestic - imports))
-  const exports = exportTons(good, price, context.priorPrices, context.priorRelease, context.outSlots, releasable)
+  const exports = exportTons(good, price, context, releasable)
   return Math.max(0, domestic - imports) + exports
 }
 
@@ -2363,7 +2860,7 @@ function firmPrice(
       if (rival.price < price) cheaper += rival.tons
       else if (rival.price === price) same += rival.tons
     }
-    if (price > PRICE_FLOOR) cheaper += importSupply(good, price - 1, context) * 12
+    if (price > PRICE_FLOOR) cheaper += importYearSupply(good, price - 1, context)
     const profit = firmProfit(price, cost, own, firmDemand(good, price, steps, block, context), cheaper, same)
     if (profit > bestProfit || (profit === bestProfit && profit > 0 && price > best)) {
       bestProfit = profit
@@ -2447,35 +2944,45 @@ function rawReserve(good: Good, month: number): { short: number; long: number } 
 /** Monthly tons of this good the inbound wagon would carry at this price. Other goods fill slots at last month's dollar margin. Empty room, and any slot this price outbids, is available once the price clears the foreign list by this month's haul cost. */
 function importSupply(good: Good, price: number, context: ProfitQuote): number {
   const foreign = foreignLane(good, "ask")
-  if (foreign === null || context.inSlots <= 0) return 0
-  if (price < foreign + haulSpread(context.priorPrices)) return 0
-  return importBidTons(good, price, context.inSlots, context)
+  const pools = monthPools(context, "import")
+  if (foreign === null || poolRoom(good, pools) <= 0) return coastalImportTons(good, price, context, false)
+  if (price < foreign + haulSpread(context.priorPrices)) return coastalImportTons(good, price, context, false)
+  return importBidTons(good, price, poolRoom(good, pools), context, false) + coastalImportTons(good, price, context, false)
+}
+
+/** Yearly inbound tons. A quiet month is not multiplied by twelve. */
+function importYearSupply(good: Good, price: number, context: ProfitQuote): number {
+  const foreign = foreignLane(good, "ask")
+  const pools = yearPools(context, "import")
+  if (foreign === null || poolRoom(good, pools) <= 0) return coastalImportTons(good, price, context, true)
+  if (price < foreign + haulSpread(context.priorPrices)) return coastalImportTons(good, price, context, true)
+  return importBidTons(good, price, poolRoom(good, pools), context, true) + coastalImportTons(good, price, context, true)
 }
 
 /** Tons of the inbound wagon this price wins against last month's real bids. A wider dollar margin loads first. */
-function importBidTons(good: Good, price: number, offer: number, context: ProfitQuote): number {
+function importBidTons(good: Good, price: number, offer: number, context: ProfitQuote, yearly: boolean): number {
   const foreign = foreignLane(good, "ask")
-  if (foreign === null || context.inSlots <= 0 || offer <= 0) return 0
+  const pools = yearly ? yearPools(context, "import") : monthPools(context, "import")
+  if (foreign === null || poolRoom(good, pools) <= 0 || offer <= 0) return 0
   if (price < foreign + haulSpread(context.priorPrices)) return 0
-  const capTons = (item: Good, tons: number) => (desk?.live ? Math.min(tons, desk.appetite(item, "import")) : tons)
-  const rows: { margin: number; tons: number; self: boolean }[] = [{ margin: price - foreign, tons: capTons(good, offer), self: true }]
+  const span = yearly ? 12 : 1
+  const capTons = (item: Good, tons: number) => (desk?.live ? Math.min(tons, desk.appetite(item, "import") * span) : tons)
+  const rows: { good: Good; margin: number; tons: number; self: boolean }[] = [{ good, margin: price - foreign, tons: capTons(good, offer), self: true }]
   for (const other of GOODS) {
     if (other === good) continue
-    const tons = capTons(other, context.importBids[other] ?? 0)
+    const tons = capTons(other, (context.importBids[other] ?? 0) * span)
     const quote = foreignLane(other, "ask")
     if (tons <= 0 || quote === null) continue
     const margin = (context.priorPrices[other] ?? 0) - quote
     if (margin < haulSpread(context.priorPrices)) continue
-    rows.push({ margin, tons, self: false })
+    rows.push({ good: other, margin, tons, self: false })
   }
   rows.sort((a, b) => b.margin - a.margin || (a.self ? 1 : 0) - (b.self ? 1 : 0))
-  let slots = context.inSlots
   let won = 0
   for (const row of rows) {
-    if (slots <= 0) break
-    const take = Math.min(row.tons, slots)
+    if (pools.caravan <= 0 && pools.post <= 0) break
+    const take = takePool(row.good, row.tons, pools)
     if (row.self) won = take
-    slots -= take
   }
   return won
 }
@@ -2489,11 +2996,10 @@ function importCoverPrice(good: Good, posted: number, context: ProfitQuote): num
   if (foreign === null) return posted
   const offer = context.importBids[good] ?? 0
   const floor = foreign + haulSpread(context.priorPrices)
-  if (offer <= 0 || context.inSlots <= 0) return floor
-  let total = 0
-  for (const item of GOODS) total += context.importBids[item] ?? 0
-  if (total <= context.inSlots) return floor
-  const want = Math.min(offer, context.inSlots)
+  const room = poolRoom(good, monthPools(context, "import"))
+  if (offer <= 0 || room <= 0) return floor
+  const want = Math.min(offer, room)
+  if (importBidTons(good, floor, want, context, false) + 1e-9 >= want) return floor
   const candidates = [floor]
   for (const other of GOODS) {
     if (other === good) continue
@@ -2509,7 +3015,7 @@ function importCoverPrice(good: Good, posted: number, context: ProfitQuote): num
   let mostPrice = floor
   for (const price of candidates) {
     if (price < PRICE_FLOOR || price > PRICE_CEILING) continue
-    const won = importBidTons(good, price, want, context)
+    const won = importBidTons(good, price, want, context, false)
     if (won + 1e-9 >= want && (qualified === null || price < qualified)) qualified = price
     if (won > most + 1e-9 || (Math.abs(won - most) <= 1e-9 && price < mostPrice)) {
       most = won
@@ -2524,10 +3030,11 @@ function importCoverPrice(good: Good, posted: number, context: ProfitQuote): num
 /** Tons of the monthly export wagon this price wins against last month's list. A wider dollar spread loads first. */
 function exportCoverTons(good: Good, price: number, offer: number, context: ProfitQuote): number {
   const foreign = foreignLane(good, "bid")
-  if (foreign === null || context.outSlots <= 0 || offer <= 0) return 0
-  if (foreign - price < haulSpread(context.priorPrices)) return 0
+  const pools = monthPools(context, "export")
+  if (foreign === null || poolRoom(good, pools) <= 0 || offer <= 0) return coastalExportTons(good, price, context, offer, false)
+  if (foreign - price < haulSpread(context.priorPrices)) return coastalExportTons(good, price, context, offer, false)
   const capTons = (item: Good, tons: number) => (desk?.live ? Math.min(tons, desk.appetite(item, "export")) : tons)
-  const rows: { spread: number; tons: number; self: boolean }[] = [{ spread: foreign - price, tons: capTons(good, offer), self: true }]
+  const rows: { good: Good; spread: number; tons: number; self: boolean }[] = [{ good, spread: foreign - price, tons: capTons(good, offer), self: true }]
   for (const other of GOODS) {
     if (other === good) continue
     const quote = foreignLane(other, "bid")
@@ -2535,18 +3042,16 @@ function exportCoverTons(good: Good, price: number, offer: number, context: Prof
     if (quote === null || release <= 0) continue
     const spread = quote - (context.priorPrices[other] ?? 0)
     if (spread < haulSpread(context.priorPrices)) continue
-    rows.push({ spread, tons: release, self: false })
+    rows.push({ good: other, spread, tons: release, self: false })
   }
   rows.sort((a, b) => b.spread - a.spread || (a.self ? 1 : 0) - (b.self ? 1 : 0))
-  let slots = context.outSlots
   let won = 0
   for (const row of rows) {
-    if (slots <= 0) break
-    const take = Math.min(row.tons, slots)
+    if (pools.caravan <= 0 && pools.post <= 0) break
+    const take = takePool(row.good, row.tons, pools)
     if (row.self) won = take
-    slots -= take
   }
-  return won
+  return won + coastalExportTons(good, price, context, offer, false)
 }
 
 /** A spare pile with no wagon pulls the posted price toward $1 by spare / (reserve + spare). A small spare barely moves it. */
@@ -2565,7 +3070,8 @@ function surplusFloor(posted: number, reserveTons: number, spare: number): numbe
 function exportCoverPrice(good: Good, surplus: number, months: number, posted: number, reserveTons: number, context: ProfitQuote): number {
   const foreign = foreignLane(good, "bid")
   if (surplus <= 0 || months <= 0) return Math.max(PRICE_FLOOR, Math.round(posted))
-  const room = desk?.live ? Math.min(context.outSlots, desk.appetite(good, "export")) : context.outSlots
+  const monthRoom = poolRoom(good, monthPools(context, "export"))
+  const room = desk?.live ? Math.min(monthRoom, desk.appetite(good, "export")) : monthRoom
   if (foreign === null || room <= 0 || foreign - haulSpread(context.priorPrices) < PRICE_FLOOR) return surplusFloor(posted, reserveTons, surplus)
   const want = Math.min(surplus / months, room)
   if (want <= 0) return posted
@@ -2728,8 +3234,10 @@ function exportOffers(
   missedShop: ReadonlySet<string>,
 ): ExportOffer[] {
   const offers: ExportOffer[] = []
+  const postOnly = routes.kindOf.get(postId) === "trading-post"
   for (const good of GOODS) {
     if (imported.has(good)) continue
+    if (postOnly && !postGood(good)) continue
     const foreign = foreignLane(good, "bid")
     if (foreign === null) continue
     if (exportRank(exportable(farms, stock, targets, good, includePool), use[good] ?? 0, good, month) === null) continue
@@ -2943,6 +3451,106 @@ function deliverImport(farms: Farms, wealth: Int32Array, bid: ImportBid, tons: n
   return tons
 }
 
+function noteMerchant(good: Good, way: "out" | "in", tons: number) {
+  if (tons <= 0) return
+  const flow = merchantFlow ?? {}
+  const goods = flow.merchant ?? {}
+  const row = goods[good] ?? { out: 0, in: 0 }
+  row[way] += tons
+  goods[good] = row
+  flow.merchant = goods
+  merchantFlow = flow
+}
+
+/** July. One import ton for the market or the office, then up to 1 t of spun thread from farmers. */
+function runMerchant(
+  structures: readonly Structure[],
+  farms: Farms,
+  wealth: Int32Array,
+  targets: Map<number, Record<Good, number>>,
+  staffedOffices: ReadonlySet<number>,
+  shipments: Shipment[],
+  imported: Set<Good>,
+  exported: Set<Good>,
+  month: number,
+) {
+  const post = standingPost(structures)
+  if (!post || !postShips(month)) return
+  type Demand = { good: Good; buyer: "market" | "office"; structureId: number; owner: number }
+  const demands: Demand[] = []
+  for (const id of routes.marketIds) {
+    const shop = farms.rows.find((row) => row.structureId === id)
+    if (!shop || shop.owner < 0) continue
+    for (const good of MERCHANT_IMPORTS) {
+      const target = SHELF_TARGET[good] ?? 0
+      if (!target) continue
+      const pile = shelfPile(farms, shop, good, targets, target)
+      if (pile.shelf * 2 > target) continue
+      demands.push({ good, buyer: "market", structureId: id, owner: shop.owner })
+    }
+  }
+  for (const structure of structures) {
+    if (structure.kind !== "construction-office" || structure.pending || structure.removing) continue
+    const row = farms.rows.find((item) => item.structureId === structure.id)
+    if (!row) continue
+    if ((row.store.leather ?? 0) < THREAD_LOT) demands.push({ good: "leather", buyer: "office", structureId: structure.id, owner: -1 })
+    if ((row.store["iron-tools"] ?? 0) < THREAD_LOT) demands.push({ good: "iron-tools", buyer: "office", structureId: structure.id, owner: -1 })
+    if (staffedOffices.has(structure.id) && (row.store["iron-parts"] ?? 0) * 2 <= TON) {
+      demands.push({ good: "iron-parts", buyer: "office", structureId: structure.id, owner: -1 })
+    }
+  }
+  const ranked = [...new Set(demands.map((item) => item.good))].sort((a, b) => (merchantAsk(b) ?? 0) - (merchantAsk(a) ?? 0) || a.localeCompare(b))
+  let returnBuy = false
+  for (const good of ranked) {
+    const ask = merchantAsk(good)
+    if (ask === null) continue
+    const cost = ask + MERCHANT_FEE
+    const buyers = demands.filter((item) => item.good === good).sort((a, b) => Number(a.buyer === "office") - Number(b.buyer === "office"))
+    for (const bid of buyers) {
+      const row = farms.rows.find((item) => item.structureId === bid.structureId)
+      if (!row) continue
+      if (bid.owner >= 0) {
+        if ((wealth[bid.owner] ?? 0) < cost) continue
+        credit(wealth, bid.owner, -cost)
+        rememberCost(row, good, TON, cost)
+      } else stateSpent += cost
+      row.store[good] = (row.store[good] ?? 0) + TON
+      shipments.push({ postId: post.id, good, way: "import", dollars: cost, foreign: ask, edge: "merchant", tons: 1 })
+      noteMerchant(good, "in", 1)
+      imported.add(good)
+      returnBuy = true
+      break
+    }
+    if (returnBuy) break
+  }
+
+  let bought = 0
+  let paid = 0
+  const budget = new Map<number, number>()
+  const farmsSelling = farms.rows
+    .filter((row) => routes.farmIds.has(row.structureId) && row.owner >= 0)
+    .sort((a, b) => a.structureId - b.structureId)
+  for (const row of farmsSelling) {
+    while (bought + THREAD_LOT <= THREAD_CAP) {
+      const spare = wholeLots(spareAt(farms, row, "spun-thread", targets, budget), THREAD_LOT)
+      if (spare < THREAD_LOT) break
+      row.store["spun-thread"] = (row.store["spun-thread"] ?? 0) - THREAD_LOT
+      budget.set(row.owner, Math.max(0, (budget.get(row.owner) ?? 0) - THREAD_LOT))
+      credit(wealth, row.owner, THREAD_LOT_PAY)
+      bought += THREAD_LOT
+      paid += THREAD_LOT_PAY
+    }
+    if (bought >= THREAD_CAP) break
+  }
+  if (bought > 0) {
+    const tons = bought / TON
+    noteLedger("spun-thread", bought, paid, "sold", true)
+    shipments.push({ postId: post.id, good: "spun-thread", way: "export", dollars: paid, foreign: THREAD_TON_PRICE, edge: "merchant", tons })
+    noteMerchant("spun-thread", "out", tons)
+    exported.add("spun-thread")
+  }
+}
+
 /** Each trader draws a good, then one buyer who wants at least a ton, and fills that buyer or the wagon. */
 function loadImportWagons(
   farms: Farms,
@@ -2962,8 +3570,9 @@ function loadImportWagons(
   const bids = gatherImportBids(farms, prices, targets, buildNeeds, stock, stockOwner, stockAsk)
   for (const bid of bids) noteImportBid(bid.good, Math.floor(bid.hundredths / TON))
   for (const post of posts) {
-    let room = shipping.get(post.structureId)?.in ?? 1
-    const reachable = () => bids.filter((bid) => bid.hundredths >= TON && traderOpen(bid.buyer, post.structureId) && (!routes.shopIds.includes(bid.structureId) || pairLinked(bid.structureId, post.structureId)))
+    const house = shipping.get(post.structureId)
+    let room = house ? house.in : postShips(month) ? 1 : 0
+    const reachable = () => bids.filter((bid) => bid.hundredths >= TON && traderOpen(bid.buyer, post.structureId) && postCanCarry(post.structureId, bid.good) && (!routes.shopIds.includes(bid.structureId) || pairLinked(bid.structureId, post.structureId)))
     const open = reachable()
     const wanted = open.reduce((sum, bid) => sum + Math.floor(bid.hundredths / TON), 0)
     const fill = (bid: ImportBid, tons: number) => {
@@ -3545,10 +4154,11 @@ function feedTraderLivestock(
   year: number,
   month: number,
   seed: string,
+  openIds: ReadonlySet<number>,
 ) {
   const keep = 3 * TON
   for (const structure of structures) {
-    if ((structure.kind !== "trading-post" && structure.kind !== "caravan-house") || structure.pending || structure.removing) continue
+    if (structure.kind !== "caravan-house" || structure.pending || structure.removing || !openIds.has(structure.id)) continue
     const row = farms.rows.find((item) => item.structureId === structure.id)
     const holding = owned.get(structure.id)
     if (!row || !holding) continue
@@ -3963,7 +4573,6 @@ function stockTargets(
   inputNeeds = new Map()
   const shops = new Map<number, number>()
   const markets = new Map<number, number>()
-  const posts = new Map<number, number>()
   const caravans = new Map<number, number>()
   const kept = new Map<number, { tools: number; leather: number; textiles: number; salt: number; parts: number }>()
   const inputHold = new Map<number, Record<Good, number>>()
@@ -3975,9 +4584,8 @@ function stockTargets(
   for (const structure of structures) {
     const row = owned.get(structure.id)
     if (!row || structure.pending || structure.removing) continue
-    if (structure.kind === "market" || structure.kind === "trading-post") shops.set(row.owner, (shops.get(row.owner) ?? 0) + 1)
+    if (structure.kind === "market") shops.set(row.owner, (shops.get(row.owner) ?? 0) + 1)
     if (structure.kind === "market") markets.set(row.owner, (markets.get(row.owner) ?? 0) + 1)
-    if (structure.kind === "trading-post") posts.set(row.owner, (posts.get(row.owner) ?? 0) + 1)
     if (structure.kind === "caravan-house") caravans.set(row.owner, (caravans.get(row.owner) ?? 0) + 1)
     if ((structure.kind === "workshop" || structure.kind === "sawpit") && !closedShops.has(structure.id)) {
       const bag = hold(row.owner)
@@ -4004,11 +4612,10 @@ function stockTargets(
   for (const owner of new Set([...shops.keys(), ...kept.keys(), ...caravans.keys()])) {
     const tons = emptyGoods()
     const marketCount = markets.get(owner) ?? 0
-    const postCount = posts.get(owner) ?? 0
     const caravanCount = caravans.get(owner) ?? 0
-    tons.leather += marketCount * 0.05 + postCount * 0.005 + caravanCount * 0.01
+    tons.leather += marketCount * 0.05 + caravanCount * 0.1
     tons.textiles += marketCount * 0.05
-    tons["iron-tools"] += marketCount * 0.025 + postCount * 0.005 + caravanCount * 0.01
+    tons["iron-tools"] += marketCount * 0.025 + caravanCount * 0.1
     tons["wagon-parts"] += caravanCount * 0.1
     const hundredths = emptyGoods()
     for (const good of GOODS) hundredths[good] = Math.ceil(tons[good] * STOCK_YEARS * TON - 1e-6)
@@ -4128,6 +4735,181 @@ function statePrice(good: Good, price: number): boolean {
  * can fill a site, and it is not a public sale. Spare wood at an idle office sells
  * by the ton at the town price. A building that burns or crafts with wood keeps its pile.
  */
+/** Purse prices for a caravan bill: the town price, or the connected partner ask plus $100 when that is higher. */
+export function caravanPursePrices(
+  seed: string,
+  townPrices: Partial<Record<Good, number>>,
+  edges: readonly MapEdge[],
+  terrain: Uint8Array,
+  prior: PartnerFlow | undefined,
+): Record<Good, number> {
+  const prices = {} as Record<Good, number>
+  for (const good of GOODS) prices[good] = townPrices[good] ?? 0
+  if (edges.length === 0) return prices
+  const size = Math.round(Math.sqrt(terrain.length))
+  const land = new Set(landEdges(terrain, size))
+  const open = edges.filter((edge) => land.has(edge))
+  if (open.length === 0) return prices
+  const partners = makePartners(seed, GOODS, WEST_EUROPE, open, null, new Set(open))
+  for (const good of GOODS) {
+    const regional = WEST_EUROPE[good]
+    if (!regional || regional.import === false) continue
+    let ask: number | null = null
+    for (const partner of partners) {
+      const appetite = partner.importAppetite[good] ?? 0
+      if (appetite <= 0) continue
+      const base = Math.max(1, Math.round(regional.price * (1 + (partner.markup[good] ?? 0))))
+      const tons = prior?.[partner.edge]?.[good]?.in ?? 0
+      const price = elasticityPrice(base, appetite, partner.elasticity[good] ?? 2, tons, "import")
+      if (ask === null || price < ask) ask = price
+    }
+    if (ask === null) continue
+    prices[good] = Math.max(prices[good] ?? 0, ask + 100)
+  }
+  return prices
+}
+
+const OPENING_LOT = 10
+const OPENING_FEE = 100
+
+/**
+ * Construction materials and starting supplies. Local lots of 0.1 t first.
+ * Otherwise the partner whose road reaches this house, at that ask plus $100 a ton.
+ */
+function buyCaravanOpening(
+  houses: readonly CaravanHouse[],
+  structures: readonly Structure[],
+  owned: Map<number, Holding>,
+  farms: Farms,
+  stock: Record<Good, number>,
+  stockOwner: Partial<Record<Good, number>>,
+  stockAsk: Partial<Record<Good, number>>,
+  wealth: Int32Array,
+  prices: Record<Good, number>,
+  targets: Map<number, Record<Good, number>>,
+  roadBook: RoadBook,
+  terrain: Uint8Array,
+): { structureId: number; good: Good; taken: number }[] {
+  const bought: { structureId: number; good: Good; taken: number }[] = []
+  const size = Math.round(Math.sqrt(terrain.length))
+  const byId = new Map(structures.map((structure) => [structure.id, structure]))
+  for (const house of houses) {
+    const holding = owned.get(house.structureId)
+    const structure = byId.get(house.structureId)
+    const row = farms.rows.find((item) => item.structureId === house.structureId)
+    if (!holding || !structure || !row || structure.removing) continue
+    const needs = house.needs.map((need) => ({ ...need }))
+    const supplies = (house.supplies ?? []).map((need) => ({ ...need }))
+    const edges = reachedEdges(structure, roadBook, size)
+    const bills = [
+      { needs, store: false },
+      { needs: supplies, store: true },
+    ]
+    for (const bill of bills) {
+      for (const need of bill.needs) {
+        while (need.hundredths > 0) {
+          const lot = Math.min(OPENING_LOT, need.hundredths)
+          const local = buyOpeningLocal(farms, stock, stockOwner, stockAsk, wealth, holding.owner, need.good, lot, prices, targets, house.structureId)
+          let taken = local
+          if (taken < lot) {
+            const foreign = buyOpeningForeign(wealth, holding.owner, need.good, lot, edges)
+            if (foreign) taken = lot
+          }
+          if (taken < lot) break
+          need.hundredths -= lot
+          if (bill.store) row.store[need.good] = (row.store[need.good] ?? 0) + lot
+          bought.push({ structureId: house.structureId, good: need.good, taken: lot })
+        }
+      }
+    }
+  }
+  return bought
+}
+
+function buyOpeningLocal(
+  farms: Farms,
+  stock: Record<Good, number>,
+  stockOwner: Partial<Record<Good, number>>,
+  stockAsk: Partial<Record<Good, number>>,
+  wealth: Int32Array,
+  buyer: number,
+  good: Good,
+  lot: number,
+  prices: Record<Good, number>,
+  targets: Map<number, Record<Good, number>>,
+  buyerSite: number,
+): number {
+  const unit = offerPrice(good, prices)
+  const budget = new Map<number, number>()
+  let best: { price: number; row: FarmRecord | null; pool: boolean } | null = null
+  for (const row of farms.rows) {
+    if (row.structureId === buyerSite) continue
+    const kind = routes.kindOf.get(row.structureId)
+    if (kind !== "market" && kind !== "workshop" && kind !== "sawpit" && kind !== "farmstead" && kind !== "construction-office" && kind !== "caravan-house") continue
+    if (!haulAllowed(row.structureId, buyerSite)) continue
+    if (!sellProtein(row.structureId, good)) continue
+    if (good === "wood" && keepsWood(row.structureId, farms)) continue
+    const office = kind === "construction-office"
+    const room = office || kind === "market" ? (row.store[good] ?? 0) : spareAt(farms, row, good, targets, budget)
+    if (!office && kind !== "market") budget.set(row.owner, (budget.get(row.owner) ?? 0) - room)
+    if (room < lot) continue
+    const price = kind === "market" || (office && good !== "wood") ? sellPrice(row.cost?.[good] ?? unit) : workshopAsk(row.structureId, good, unit)
+    if (!best || price < best.price) best = { price, row, pool: false }
+  }
+  const poolOwner = stockOwner[good]
+  const poolRoom = stock[good] ?? 0
+  const poolPrice = stockAsk[good] ?? unit
+  const pool = poolOwner !== undefined && poolOwner !== buyer && poolRoom >= lot ? { owner: poolOwner, price: poolPrice } : null
+  if (pool && (!best || pool.price < best.price)) best = { price: pool.price, row: null, pool: true }
+  if (!best) return 0
+  const cost = best.price <= 0 ? 0 : Math.round((best.price * lot) / TON)
+  if ((wealth[buyer] ?? 0) < cost) return 0
+  if (best.pool && pool) {
+    payFor(wealth, buyer, pool.owner, pool.price, lot)
+    stock[good] = (stock[good] ?? 0) - lot
+    return lot
+  }
+  if (!best.row) return 0
+  payFor(wealth, buyer, best.row.owner, best.price, lot)
+  best.row.store[good] = (best.row.store[good] ?? 0) - lot
+  return lot
+}
+
+function buyOpeningForeign(wealth: Int32Array, buyer: number, good: Good, lot: number, edges: readonly MapEdge[]): boolean {
+  if (!desk?.live || edges.length === 0) return false
+  const saved = desk.capture()
+  const lane = desk.buyDirect(good, lot / TON, edges)
+  if (!lane) return false
+  const dollars = Math.round(((lane.price + OPENING_FEE) * lot) / TON)
+  if (!payForeign(wealth, buyer, dollars)) {
+    desk.restore(saved)
+    return false
+  }
+  return true
+}
+
+/** After a January use, an open caravan buys leather and tools back up to 0.1 t on the ordinary path. */
+function keepCaravanTools(
+  post: Holding,
+  farms: Farms,
+  stock: Record<Good, number>,
+  stockOwner: Partial<Record<Good, number>>,
+  stockAsk: Partial<Record<Good, number>>,
+  wealth: Int32Array,
+  prices: Record<Good, number>,
+  targets: Map<number, Record<Good, number>>,
+  marketIds: number[],
+) {
+  const row = farms.rows.find((item) => item.structureId === post.structureId)
+  if (!row) return
+  for (const good of ["leather", "iron-tools"] as const) {
+    const short = OPENING_LOT - (row.store[good] ?? 0)
+    if (short <= 0) continue
+    const bought = buyGoods(farms, stock, stockOwner, stockAsk, wealth, post.owner, good, short, prices, targets, marketIds, buyerDeal(farms, post.owner), "supply")
+    if (bought.taken > 0) row.store[good] = (row.store[good] ?? 0) + bought.taken
+  }
+}
+
 function buyBuild(
   farms: Farms,
   stock: Record<Good, number>,
@@ -5108,7 +5890,6 @@ function monthlyUse(
 ): Record<Good, number> {
   const use = emptyGoods()
   let fuel = 0
-  let posts = 0
   let caravanGrain = 0
   let caravanLeather = 0
   let caravanTools = 0
@@ -5121,8 +5902,7 @@ function monthlyUse(
   for (const structure of structures) {
     if (!ownedIds.has(structure.id)) continue
     if (context ? heatsHouse(structure, context.farms) : isHouse(structure) && structure.kind !== "workshop" && structure.kind !== "sawpit") fuel += 1
-    if (structure.kind === "trading-post") posts += 1
-    if (!structure.pending && !structure.removing && (structure.kind === "trading-post" || structure.kind === "caravan-house")) traderHerds += 1
+    if (!structure.pending && !structure.removing && structure.kind === "caravan-house") traderHerds += 1
     if (structure.kind === "caravan-house" && context?.caravanStaff?.has(structure.id)) {
       const staff = context.caravanStaff.get(structure.id) ?? 0
       caravanGrain += 4
@@ -5138,9 +5918,9 @@ function monthlyUse(
   }
   const woodMonth = low < 4 ? 4 : 2
   use.wood += fuel * woodMonth
-  use.grain += (posts * 3) / 12 + caravanGrain / 12 + HAUL_GRAIN * (context?.haulTons ?? 0)
-  use.leather += (posts * 0.005 + caravanLeather) / 12 + farmLeather / 12
-  use["iron-tools"] += (posts * 0.005 + caravanTools) / 12 + farmIron / 12
+  use.grain += caravanGrain / 12 + HAUL_GRAIN * (context?.haulTons ?? 0)
+  use.leather += caravanLeather / 12 + farmLeather / 12
+  use["iron-tools"] += caravanTools / 12 + farmIron / 12
   use["iron-parts"] += farmParts / 12
   use["wagon-parts"] += caravanWagons / 12
   use.barrels += caravanBarrels / 12
@@ -5335,7 +6115,7 @@ function forSaleStock(
 }
 
 function isHouse(structure: Structure): boolean {
-  return !structure.pending && !structure.removing && (structure.kind === "farmstead" || structure.kind === "shack" || structure.kind === "market" || structure.kind === "trading-post" || structure.kind === "caravan-house" || structure.kind === "workshop" || structure.kind === "sawpit" || structure.kind === "shop")
+  return !structure.pending && !structure.removing && (structure.kind === "farmstead" || structure.kind === "shack" || structure.kind === "market" || structure.kind === "caravan-house" || structure.kind === "workshop" || structure.kind === "sawpit" || structure.kind === "shop")
 }
 
 /** Sawmills and blacksmiths heat with their own waste. Every other house burns fuel. */
@@ -6229,7 +7009,7 @@ function importForBatch(
   const qty = coverLots(left, TON)
   const bill = Math.round((ask.price * qty) / TON)
   if (bill > budget) return 0
-  const slot = importSlots.find((item) => (inboundRoom.get(item.structureId) ?? 0) >= qty && traderOpen(buyer, item.structureId))
+  const slot = importSlots.find((item) => (inboundRoom.get(item.structureId) ?? 0) >= qty && traderOpen(buyer, item.structureId) && postCanCarry(item.structureId, good))
   if (!slot) return 0
   const paid = payImport(wealth, buyer, { structureId: slot.structureId, owner: slot.owner, price: ask.price, room: qty, fee: ask.fee }, good, qty)
   if (paid < 0) return 0

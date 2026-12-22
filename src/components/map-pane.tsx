@@ -2,7 +2,7 @@
 
 import { useEffect, useImperativeHandle, useRef, useState, type PointerEvent as ReactPointerEvent, type Ref } from "react"
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { CARAVAN_STYLE, caravanPreview, FARMSTEAD_CAP, FARMSTEAD_MIN, farmRect, GRAMMAR_STYLE, grammarPreview, HOME_STYLE, isPlaced, isWater, OFFICE_STYLE, officePreview, PLOP_STYLE, raisedGround, SCHOOL_STYLE, SHACK_STYLE, shackPreview, shopPreview, type BuildTool, type Structure } from "@/lib/buildings"
+import { CARAVAN_STYLE, caravanPreview, FARMSTEAD_CAP, FARMSTEAD_MIN, farmRect, GRAMMAR_STYLE, grammarPreview, HOME_STYLE, isPlaced, isWater, OFFICE_STYLE, officePreview, PLOP_STYLE, raisedGround, SCHOOL_STYLE, SHACK_STYLE, shackPreview, shopPreview, WHARF_STYLE, wharfPreview, type BuildTool, type Structure } from "@/lib/buildings"
 import { paintLayer } from "@/lib/colors"
 import { bridgeTileOpen, cardinalLine } from "@/lib/roads"
 import { Terrain, type LayerId, type World } from "@/lib/types"
@@ -425,6 +425,10 @@ function drawStructures(context: CanvasRenderingContext2D, structures: readonly 
       drawLabelBox(context, structure.tiles, size, view, CARAVAN_STYLE.fill, CARAVAN_STYLE.label, alpha)
       continue
     }
+    if (structure.kind === "wharf") {
+      drawLabelBox(context, structure.tiles, size, view, WHARF_STYLE.fill, WHARF_STYLE.label, alpha)
+      continue
+    }
     if (structure.kind === "schoolhouse") {
       drawLabelBox(context, structure.tiles, size, view, SCHOOL_STYLE.fill, SCHOOL_STYLE.label, alpha, SCHOOL_STYLE.ink)
       continue
@@ -542,6 +546,12 @@ function drawGhost(
     const preview = caravanPreview(hover.x, hover.y, world.size, world.terrain, world.feature, taken)
     if (!preview) return
     drawLabelBox(context, preview.tiles, world.size, view, preview.open ? CARAVAN_STYLE.fill : "rgba(168, 48, 36, 0.9)", CARAVAN_STYLE.label, 0.45)
+    return
+  }
+  if (tool === "wharf") {
+    const preview = wharfPreview(hover.x, hover.y, world.size, world.terrain, taken, world.coast)
+    if (!preview) return
+    drawLabelBox(context, preview.tiles, world.size, view, preview.open ? WHARF_STYLE.fill : "rgba(168, 48, 36, 0.9)", WHARF_STYLE.label, 0.45)
     return
   }
   const size = world.size

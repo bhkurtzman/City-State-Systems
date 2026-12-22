@@ -5,7 +5,7 @@ import { Feature, Terrain } from "@/lib/types"
 
 /** A sale price is twenty yearly lease payments. */
 const SALE_PER_LEASE = 20
-/** Farmsteads above this many tiles, and every shop, post, and market, need a purse. */
+/** Farmsteads above this many tiles, and every shop and market, need a purse. */
 const LARGE_FARM = 1000
 /** That purse is this many years of one adult's cost of living, after the opening decade. */
 const WEALTH_YEARS = 5
@@ -131,8 +131,8 @@ export type FoundingOffer = {
  * Record new plots, return a dead owner's plot to the state, charge leases
  * that are due, then offer anything the state still holds.
  * With a founding table, the wealthiest seeker draws one plot. A market goes
- * first. A trading family is offered a caravan house next, when trade is open.
- * The draw then covers farms, workshop specialties, shop specialties, posts,
+ * first.
+ * The draw then covers farms, workshop specialties, shop specialties,
  * and caravan houses. A blank profit scores three years of keep. A measured
  * profit subtracts one twentieth of that plot's sale and construction. A shop's
  * fill stays a purse test. Trade and a measured specialty under twice one adult's
@@ -163,7 +163,7 @@ export function settleHoldings(
   const rows = holdings.rows
     .filter((row) => {
       const structure = byId.get(row.structureId)
-      return structure !== undefined && structure.kind !== "construction-office" && structure.kind !== "schoolhouse" && structure.kind !== "grammar-school"
+      return structure !== undefined && structure.kind !== "construction-office" && structure.kind !== "trading-post" && structure.kind !== "schoolhouse" && structure.kind !== "grammar-school"
     })
     .map((row) => ({ ...row }))
   if (idMap) {
@@ -173,7 +173,7 @@ export function settleHoldings(
     }
   }
   for (const structure of structures) {
-    if (structure.pending || structure.removing || structure.kind === "construction-office" || structure.kind === "schoolhouse" || structure.kind === "grammar-school") continue
+    if (structure.pending || structure.removing || structure.kind === "construction-office" || structure.kind === "trading-post" || structure.kind === "schoolhouse" || structure.kind === "grammar-school") continue
     if (rows.some((row) => row.structureId === structure.id)) continue
     rows.push({ structureId: structure.id, owner: -1, lease: 0, leaseMonth: month, paid: 0 })
   }
@@ -230,7 +230,7 @@ export function propertyLines(
   size: number,
   schedule: LandSchedule,
 ): PropertyLine[] {
-  if (structure.kind === "construction-office" || structure.kind === "schoolhouse" || structure.kind === "grammar-school") return [{ label: "Owner", value: "State" }]
+  if (structure.kind === "construction-office" || structure.kind === "trading-post" || structure.kind === "schoolhouse" || structure.kind === "grammar-school") return [{ label: "Owner", value: "State" }]
   if (structure.pending) return [{ label: "Offer", value: "Not for sale yet" }]
   const row = holdings.rows.find((item) => item.structureId === structure.id)
   const living = householdLine(structure, holdings, people, row?.owner ?? -1)
@@ -254,7 +254,7 @@ export function propertyLines(
   return lines
 }
 
-const HOUSEHOLD_KIND = new Set<Structure["kind"]>(["farmstead", "shack", "market", "trading-post", "caravan-house", "workshop", "sawpit", "shop"])
+const HOUSEHOLD_KIND = new Set<Structure["kind"]>(["farmstead", "shack", "market", "caravan-house", "wharf", "workshop", "sawpit", "shop"])
 
 function householdLine(structure: Structure, holdings: Holdings, people: People, owner: number): PropertyLine | null {
   if (!HOUSEHOLD_KIND.has(structure.kind)) return null
@@ -378,13 +378,14 @@ function offerByProfit(
         }
         continue
       }
-      if (structure.kind === "trading-post") {
-        if (!tradeOpen || !canBuy(purse, quote, structure, adultCost, year, foundedYear)) continue
-        options.push({ row, structure, quote, specialty: null, score: foundingScore(founding.trader, land, adultCost) })
-        continue
-      }
       if (structure.kind === "caravan-house") {
         if (!tradeOpen || !caravan?.linked(structure)) continue
+        const extra = caravan.extra(structure)
+        if (!canBuy(purse, quote, structure, adultCost, year, foundedYear, extra)) continue
+        options.push({ row, structure, quote, specialty: null, score: foundingScore(founding.trader, land + built, adultCost) })
+      }
+      if (structure.kind === "wharf") {
+        if (!tradeOpen || !caravan) continue
         const extra = caravan.extra(structure)
         if (!canBuy(purse, quote, structure, adultCost, year, foundedYear, extra)) continue
         options.push({ row, structure, quote, specialty: null, score: foundingScore(founding.trader, land + built, adultCost) })
@@ -409,6 +410,15 @@ function offerByProfit(
       if (!caravan?.linked(structure)) continue
       const quote = quotes.get(row.structureId) as Quote
       const extra = caravan.extra(structure)
+      const pick = richest(traders.filter((id) => canBuy(wealth[id] ?? 0, quote, structure, adultCost, year, foundedYear, extra)), wealth)
+      if (pick === undefined) continue
+      take(row, structure, quote, pick, null)
+    }
+    for (const row of unsold.filter((item) => byId.get(item.structureId)?.kind === "wharf").sort(bySize(byId))) {
+      if (row.owner >= 0) continue
+      const structure = byId.get(row.structureId) as Structure
+      const quote = quotes.get(row.structureId) as Quote
+      const extra = caravan?.extra(structure) ?? Number.POSITIVE_INFINITY
       const pick = richest(traders.filter((id) => canBuy(wealth[id] ?? 0, quote, structure, adultCost, year, foundedYear, extra)), wealth)
       if (pick === undefined) continue
       take(row, structure, quote, pick, null)
@@ -494,6 +504,7 @@ function offerByWealth(
     const structure = byId.get(row.structureId) as Structure
     if (structure.kind === "workshop" && !workshopsOpen) continue
     if (structure.kind === "caravan-house" && !caravan?.linked(structure)) continue
+    if (structure.kind === "wharf" && !caravan) continue
     const quote = quotes.get(row.structureId) as Quote
     if (structure.kind === "shop") {
       const chosen = settleShop(structure, quote, seekers, wealth, adultCost, caravan)
@@ -510,16 +521,16 @@ function offerByWealth(
       seekers = seekers.filter((id) => id !== chosen.id)
       continue
     }
-    const builds = structure.kind === "caravan-house" || structure.kind === "workshop"
-    const extra = builds ? caravan?.extra(structure) ?? (structure.kind === "caravan-house" ? Number.POSITIVE_INFINITY : 0) : 0
-    const pool = structure.kind === "caravan-house" ? [...new Set([...traders, ...seekers])] : seekers
+    const builds = structure.kind === "caravan-house" || structure.kind === "workshop" || structure.kind === "wharf"
+    const extra = builds ? caravan?.extra(structure) ?? (structure.kind === "caravan-house" || structure.kind === "wharf" ? Number.POSITIVE_INFINITY : 0) : 0
+    const pool = structure.kind === "caravan-house" || structure.kind === "wharf" ? [...new Set([...traders, ...seekers])] : seekers
     const choices = pool
       .filter((id) => canBuy(wealth[id] ?? 0, quote, structure, adultCost, year, foundedYear, extra))
       .sort((a, b) => Number(traders.includes(b)) - Number(traders.includes(a)) || (wealth[b] ?? 0) - (wealth[a] ?? 0) || a - b)
     const pick = choices[0]
     if (pick === undefined) continue
     paid += assign(row, structure, quote, pick, wealth, income, incomeLog, month)
-    if ((structure.kind === "caravan-house" || structure.kind === "workshop") && caravan) {
+    if ((structure.kind === "caravan-house" || structure.kind === "workshop" || structure.kind === "wharf") && caravan) {
       const labor = caravan.labor(structure)
       if (labor > 0 && pick < wealth.length) {
         wealth[pick] -= labor

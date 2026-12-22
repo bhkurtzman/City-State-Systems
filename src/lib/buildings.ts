@@ -1,17 +1,17 @@
-import { Feature, Terrain } from "@/lib/types"
+import { Feature, Terrain, type Coast } from "@/lib/types"
 
 /** A new farmstead settles inside this range. A pending draft outside it is dropped. */
 export const FARMSTEAD_MIN = 20
 export const FARMSTEAD_CAP = 1200
 
 export type PlopKind = "trading-post" | "workshop" | "market" | "sawpit" | "shop"
-export type StructureKind = "farmstead" | "shack" | "construction-office" | "caravan-house" | "schoolhouse" | "grammar-school" | PlopKind
+export type StructureKind = "farmstead" | "shack" | "construction-office" | "caravan-house" | "wharf" | "schoolhouse" | "grammar-school" | PlopKind
 export type BuildTool = StructureKind | "logging-camp" | "mining-camp" | "cart-path" | "wooden-bridge" | "delete"
 
 /** Standing buildings of these kinds, not ones marked for removal. Deleting one frees the slot. */
 export const BUILD_CAP: Partial<Record<BuildTool, number>> = {
   "construction-office": 1,
-  "trading-post": 3,
+  "trading-post": 1,
   market: 1,
   sawpit: 1,
 }
@@ -46,6 +46,14 @@ export const HOME_STYLE = { fill: "#2f8a3e", label: "H" }
 export const SHACK_STYLE = { fill: HOME_STYLE.fill, label: "S" }
 export const OFFICE_STYLE = { fill: "#e0b400", label: "CO" }
 export const CARAVAN_STYLE = { fill: "#7a2f4a", label: "CH" }
+export const WHARF_STYLE = { fill: "#146678", label: "Wf" }
+/** A wharf before it trades. Wetland on the land half adds the cart-path wetland bill. */
+export const WHARF_HOURS = 2000
+export const WHARF_WOOD = 5000
+export const WHARF_LUMBER = 3000
+export const WHARF_PARTS = 30
+const WHARF_WETLAND_HOURS = 30
+const WHARF_WETLAND_WOOD = 100
 export const SCHOOL_STYLE = { fill: "#f7f4ea", label: "SH", ink: "#1c2430" }
 export const GRAMMAR_STYLE = { fill: "#f7f4ea", label: "GS", ink: "#1c2430" }
 export const OFFICE_SPAN = 3
@@ -58,6 +66,7 @@ const STRUCTURE_NAME: Record<StructureKind, string> = {
   "construction-office": "Construction Office",
   "trading-post": "Trading Post",
   "caravan-house": "Caravan House",
+  wharf: "Wharf",
   workshop: "Workshop",
   market: "Market",
   sawpit: "Sawpit",
@@ -93,8 +102,8 @@ export function isPlop(tool: BuildTool | null): tool is PlopKind {
 }
 
 /** A building dropped by one click: a 2×2 shop, a 1×2 shack, a 1×2 schoolhouse, a 1×3 grammar school, or a 3×3 office. */
-export function isPlaced(tool: BuildTool | null): tool is PlopKind | "shack" | "construction-office" | "caravan-house" | "schoolhouse" | "grammar-school" {
-  return isPlop(tool) || tool === "shack" || tool === "construction-office" || tool === "caravan-house" || tool === "schoolhouse" || tool === "grammar-school"
+export function isPlaced(tool: BuildTool | null): tool is PlopKind | "shack" | "construction-office" | "caravan-house" | "wharf" | "schoolhouse" | "grammar-school" {
+  return isPlop(tool) || tool === "shack" || tool === "construction-office" || tool === "caravan-house" || tool === "wharf" || tool === "schoolhouse" || tool === "grammar-school"
 }
 
 /** Prairie, scrub, or barren, and not a mountain. */
@@ -239,6 +248,201 @@ export function caravanPreview(
   return { tiles, open }
 }
 
+export type WharfPreview = { tiles: number[] }
+
+/** Hours and goods for a placed wharf. Each wetland tile on the land half adds 30 man-hours and 1 t of wood. */
+export function wharfBill(terrain: Uint8Array, feature: Uint8Array, tiles: readonly number[]): { hours: number; wood: number; lumber: number; parts: number } {
+  let hours = WHARF_HOURS
+  let wood = WHARF_WOOD
+  for (const index of tiles) {
+    if (terrain[index] !== Terrain.Flat || feature[index] !== Feature.Wetland) continue
+    hours += WHARF_WETLAND_HOURS
+    wood += WHARF_WETLAND_WOOD
+  }
+  return { hours, wood, lumber: WHARF_LUMBER, parts: WHARF_PARTS }
+}
+
+/**
+ * A 2×3 wharf with the click as the northwest corner. One half is flat land, wetland allowed,
+ * and the other half is sea or fresh water that reaches the sea. The long side follows the shore.
+ * Two tiles of open water stand beyond the water half, and the line past them hits land before the map edge.
+ * A sea berth also needs land in the map's ocean direction before that edge.
+ * Null when no 2×3 fits on the map. The tiles are drawn red when the shore test fails.
+ */
+export function wharfPreview(
+  x: number,
+  y: number,
+  size: number,
+  terrain: Uint8Array,
+  blocked: (index: number) => boolean,
+  coast: Coast = "none",
+): (WharfPreview & { open: boolean }) | null {
+  const layouts = wharfLayouts(x, y, size)
+  if (layouts.length === 0) return null
+  let best: { tiles: number[]; depth: number } | null = null
+  for (const layout of layouts) {
+    if (!wharfOpen(layout, size, terrain, blocked, coast)) continue
+    const depth = wharfDepth(layout, size, terrain)
+    if (!best || depth > best.depth) best = { tiles: layout.tiles, depth }
+  }
+  if (best) return { tiles: best.tiles, open: true }
+  return { tiles: layouts[0].tiles, open: false }
+}
+
+type WharfLayout = { tiles: number[]; land: number[]; water: number[]; dx: number; dy: number }
+
+function wharfLayouts(x: number, y: number, size: number): WharfLayout[] {
+  const specs: { columns: number; rows: number; waterColumn: number; waterRow: number; dx: number; dy: number }[] = [
+    { columns: 2, rows: 3, waterColumn: 0, waterRow: -1, dx: -1, dy: 0 },
+    { columns: 2, rows: 3, waterColumn: 1, waterRow: -1, dx: 1, dy: 0 },
+    { columns: 3, rows: 2, waterColumn: -1, waterRow: 0, dx: 0, dy: -1 },
+    { columns: 3, rows: 2, waterColumn: -1, waterRow: 1, dx: 0, dy: 1 },
+  ]
+  const layouts: WharfLayout[] = []
+  for (const spec of specs) {
+    if (x < 0 || y < 0 || x + spec.columns > size || y + spec.rows > size) continue
+    const tiles: number[] = []
+    const land: number[] = []
+    const water: number[] = []
+    for (let row = 0; row < spec.rows; row++) {
+      for (let column = 0; column < spec.columns; column++) {
+        const index = (y + row) * size + (x + column)
+        tiles.push(index)
+        const wet = (spec.waterColumn >= 0 && column === spec.waterColumn) || (spec.waterRow >= 0 && row === spec.waterRow)
+        if (wet) water.push(index)
+        else land.push(index)
+      }
+    }
+    layouts.push({ tiles, land, water, dx: spec.dx, dy: spec.dy })
+  }
+  return layouts
+}
+
+function wharfOpen(layout: WharfLayout, size: number, terrain: Uint8Array, blocked: (index: number) => boolean, coast: Coast): boolean {
+  if (layout.tiles.some(blocked)) return false
+  if (layout.land.some((index) => terrain[index] !== Terrain.Flat)) return false
+  if (layout.water.some((index) => !channel(terrain, index) || !reachesSea(terrain, size, index))) return false
+  for (const index of layout.water) {
+    const x = index % size
+    const y = (index - x) / size
+    for (let step = 1; step <= 2; step++) {
+      const nx = x + layout.dx * step
+      const ny = y + layout.dy * step
+      if (nx < 0 || ny < 0 || nx >= size || ny >= size || !channel(terrain, ny * size + nx)) return false
+    }
+    if (!sheltered(terrain, size, x + layout.dx * 3, y + layout.dy * 3, layout.dx, layout.dy)) return false
+  }
+  return seaSheltered(layout, size, terrain, coast)
+}
+
+/** A sea berth needs land toward the open ocean. A fresh-water berth keeps the cross-channel test only. */
+function seaSheltered(layout: WharfLayout, size: number, terrain: Uint8Array, coast: Coast): boolean {
+  const vector = seaVector(coast)
+  if (!vector || layout.water.every((index) => terrain[index] !== Terrain.Sea)) return true
+  for (const index of layout.water) {
+    if (terrain[index] !== Terrain.Sea) continue
+    const x = index % size
+    const y = (index - x) / size
+    if (!sheltered(terrain, size, x + vector.dx, y + vector.dy, vector.dx, vector.dy)) return false
+  }
+  return true
+}
+
+function seaVector(coast: Coast): { dx: number; dy: number } | null {
+  if (coast === "west") return { dx: -1, dy: 0 }
+  if (coast === "east") return { dx: 1, dy: 0 }
+  if (coast === "north") return { dx: 0, dy: -1 }
+  if (coast === "south") return { dx: 0, dy: 1 }
+  return null
+}
+
+function wharfDepth(layout: WharfLayout, size: number, terrain: Uint8Array): number {
+  let depth = Number.POSITIVE_INFINITY
+  for (const index of layout.water) {
+    let x = index % size
+    let y = (index - x) / size
+    let run = 0
+    while (x >= 0 && y >= 0 && x < size && y < size && channel(terrain, y * size + x)) {
+      run += 1
+      x += layout.dx
+      y += layout.dy
+    }
+    if (run < depth) depth = run
+  }
+  return depth
+}
+
+function channel(terrain: Uint8Array, index: number): boolean {
+  const ground = terrain[index]
+  return ground === Terrain.Sea || ground === Terrain.Fresh
+}
+
+/** The line past the clearance hits dry ground before it leaves the map. */
+function sheltered(terrain: Uint8Array, size: number, x: number, y: number, dx: number, dy: number): boolean {
+  let cx = x
+  let cy = y
+  while (cx >= 0 && cy >= 0 && cx < size && cy < size) {
+    if (!channel(terrain, cy * size + cx)) return true
+    cx += dx
+    cy += dy
+  }
+  return false
+}
+
+let seaReachKey: Uint8Array | null = null
+let seaReachMask: Uint8Array | null = null
+
+/** Fresh water that can reach the sea by a cardinal walk, or a sea tile itself. */
+function reachesSea(terrain: Uint8Array, size: number, index: number): boolean {
+  if (terrain[index] === Terrain.Sea) return true
+  if (terrain[index] !== Terrain.Fresh) return false
+  if (seaReachKey !== terrain || seaReachMask?.length !== terrain.length) {
+    seaReachMask = markSeaReach(terrain, size)
+    seaReachKey = terrain
+  }
+  return seaReachMask[index] === 1
+}
+
+function markSeaReach(terrain: Uint8Array, size: number): Uint8Array {
+  const reach = new Uint8Array(terrain.length)
+  const queue = new Int32Array(terrain.length)
+  let head = 0
+  let tail = 0
+  const push = (index: number) => {
+    if (reach[index]) return
+    reach[index] = 1
+    queue[tail++] = index
+  }
+  for (let index = 0; index < terrain.length; index++) {
+    if (terrain[index] !== Terrain.Fresh) continue
+    const x = index % size
+    const y = (index - x) / size
+    if (
+      (x > 0 && terrain[index - 1] === Terrain.Sea) ||
+      (x + 1 < size && terrain[index + 1] === Terrain.Sea) ||
+      (y > 0 && terrain[index - size] === Terrain.Sea) ||
+      (y + 1 < size && terrain[index + size] === Terrain.Sea)
+    ) push(index)
+  }
+  while (head < tail) {
+    const index = queue[head++]
+    const x = index % size
+    const y = (index - x) / size
+    const step = (nx: number, ny: number) => {
+      if (nx < 0 || ny < 0 || nx >= size || ny >= size) return
+      const next = ny * size + nx
+      if (reach[next] || terrain[next] !== Terrain.Fresh) return
+      reach[next] = 1
+      queue[tail++] = next
+    }
+    step(x - 1, y)
+    step(x + 1, y)
+    step(x, y - 1)
+    step(x, y + 1)
+  }
+  return reach
+}
+
 /** Sea, a lake, a river, or wetland. Lakes and rivers are both stored as fresh water. */
 export function isWater(terrain: Uint8Array, feature: Uint8Array, index: number): boolean {
   const ground = terrain[index]
@@ -337,6 +541,7 @@ export function applyBuild(
   latch: Set<number>,
   allowNew = false,
   roads: ReadonlySet<number> = new Set(),
+  coast: Coast = "none",
 ): Settlement {
   if (cells.length === 0 || tool === null) return settlement
   if (tool === "farmstead") {
@@ -374,6 +579,9 @@ export function applyBuild(
   }
   if (mode === "place" && tool === "caravan-house") {
     return placeCaravan(settlement, cells[0].x, cells[0].y, size, terrain, feature, roads)
+  }
+  if (mode === "place" && tool === "wharf") {
+    return placeWharf(settlement, cells[0].x, cells[0].y, size, terrain, roads, coast)
   }
   if (mode === "place" && isPlop(tool)) {
     if (!canBuild(settlement.structures, tool)) return settlement
@@ -705,6 +913,27 @@ function placeOffice(
   if (!preview?.open) return settlement
   return append(settlement, {
     kind: "construction-office",
+    tiles: preview.tiles,
+    fresh: preview.tiles,
+    pending: true,
+    removing: false,
+    home: null,
+  })
+}
+
+function placeWharf(
+  settlement: Settlement,
+  x: number,
+  y: number,
+  size: number,
+  terrain: Uint8Array,
+  roads: ReadonlySet<number>,
+  coast: Coast,
+): Settlement {
+  const preview = wharfPreview(x, y, size, terrain, (index) => roads.has(index) || findStructure(settlement, index) !== undefined, coast)
+  if (!preview?.open) return settlement
+  return append(settlement, {
+    kind: "wharf",
     tiles: preview.tiles,
     fresh: preview.tiles,
     pending: true,

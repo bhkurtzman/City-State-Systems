@@ -199,7 +199,17 @@ export type FarmRecord = {
   askYear?: number
 }
 
-export type Farms = { rows: FarmRecord[] }
+export type Farms = {
+  rows: FarmRecord[]
+  /** Household heads of the founding families. Only these heads receive the starting pantry. */
+  founding?: number[]
+  /** Founding heads who have already received that pantry. */
+  allotted?: number[]
+  /** Founding heads whose first farmstead has already received the farm supplies. */
+  supplied?: number[]
+  /** A founding family has already received the sawpit tools. */
+  sawpitTools?: boolean
+}
 
 type OwnerRow = { structureId: number; owner: number }
 
@@ -226,26 +236,29 @@ export function emptyFarms(): Farms {
   return { rows: [] }
 }
 
-/** Hundredths. A house opens with half a ton of grain, vegetables, and fruit, 2 tons of dairy, and 20 tons of wood. */
+/** Hundredths. A founding household opens with 1 t of grain, vegetables, and fruit, 2 t of dairy, 0.5 t of meat and fish, 0.1 t of salt, clothing, and shoes, and 30 t of wood. */
 const HOUSEHOLD_START: Partial<Record<Good, number>> = {
-  grain: 50,
-  vegetables: 50,
-  fruit: 50,
+  grain: 100,
+  vegetables: 100,
+  fruit: 100,
   dairy: 200,
-  wood: 2000,
+  meat: 50,
+  fish: 50,
+  salt: 10,
+  clothing: 10,
+  shoes: 10,
+  wood: 3000,
 }
 
-/**
- * Hundredths. A trading post opens with one year of supplies: 3 t grain,
- * 0.01 t leather, and 0.01 t iron tools. Each tool and leather use is a 5% chance of 0.1 t,
- * and a year under a hundredth is rounded up to one. The post also opens with 3 t of livestock.
- */
-const BUSINESS_YEAR: Partial<Record<Good, number>> = {
-  grain: 300,
-  leather: 1,
-  "iron-tools": 1,
-  livestock: 300,
+/** Hundredths. The first farmstead of a founding family opens with 0.1 t of leather, iron parts, and iron tools. */
+const FARM_START: Partial<Record<Good, number>> = {
+  leather: 10,
+  "iron-parts": 10,
+  "iron-tools": 10,
 }
+
+/** Hundredths. A sawpit occupied by a founding family opens with 0.1 t of iron tools. */
+const SAWPIT_TOOLS = 10
 
 /** Hundredths a market keeps on the shelf. One refill a month, in whole tons. */
 export const SHELF_TARGET: Partial<Record<Good, number>> = {
@@ -268,33 +281,33 @@ export const SHELF_TARGET: Partial<Record<Good, number>> = {
 
 /**
  * Dollars per ton the opening shelf is treated as having cost.
- * Foreign list price. Fruit and vegetables have no list price.
- * Meat, fish, and dairy use the same local caps as the town quote.
+ * Half the old opening cost, so the starting stock sells for about half.
+ * Later refills use what the market actually paid.
  */
 const SHELF_OPEN_COST: Partial<Record<Good, number>> = {
-  grain: 180,
-  fruit: 45,
-  vegetables: 40,
-  meat: 200,
-  fish: 100,
-  dairy: 30,
-  clothing: 4400,
-  shoes: 1800,
-  leather: 1200,
-  "iron-tools": 500,
-  salt: 90,
-  spices: 500,
-  "iron-parts": 700,
-  textiles: 3400,
-  barrels: 250,
+  grain: 90,
+  fruit: 23,
+  vegetables: 20,
+  meat: 100,
+  fish: 50,
+  dairy: 15,
+  clothing: 2200,
+  shoes: 900,
+  leather: 600,
+  "iron-tools": 250,
+  salt: 45,
+  spices: 250,
+  "iron-parts": 350,
+  textiles: 1700,
+  barrels: 125,
 }
 
 function isHousehold(kind: Structure["kind"]): boolean {
-  return kind === "farmstead" || kind === "shack" || kind === "market" || kind === "trading-post" || kind === "caravan-house" || kind === "workshop" || kind === "sawpit" || kind === "shop"
+  return kind === "farmstead" || kind === "shack" || kind === "market" || kind === "caravan-house" || kind === "wharf" || kind === "workshop" || kind === "sawpit" || kind === "shop"
 }
 
 function isBusiness(kind: Structure["kind"]): boolean {
-  return kind === "market" || kind === "workshop" || kind === "trading-post" || kind === "caravan-house" || kind === "sawpit" || kind === "shop"
+  return kind === "market" || kind === "workshop" || kind === "caravan-house" || kind === "wharf" || kind === "sawpit" || kind === "shop"
 }
 
 function emptyStore(): Record<Good, number> {
@@ -395,7 +408,7 @@ export function workFarms(
   const ownerOf = new Map(owners.map((row) => [row.structureId, row.owner]))
   const standing = structures.filter((structure) => {
     if (structure.removing) return false
-    if (structure.pending) return structure.kind === "caravan-house" && (ownerOf.get(structure.id) ?? -1) >= 0
+    if (structure.pending) return (structure.kind === "caravan-house" || structure.kind === "wharf") && (ownerOf.get(structure.id) ?? -1) >= 0
     return structure.kind === "farmstead" || structure.kind === "shack" || structure.kind === "construction-office" || isBusiness(structure.kind)
   })
   const land: Land = { feature: featureIn, fertility: fertilityIn, soilGain: soilGainIn, changed: false }
@@ -408,6 +421,9 @@ export function workFarms(
   }
 
   const carried = carriedPantry(farms, structures, ownerOf, idMap)
+  const founding = remapHeads(farms.founding, idMap)
+  const allotted = new Set(remapHeads(farms.allotted, idMap))
+  const supplied = new Set(remapHeads(farms.supplied, idMap))
   const rows: FarmRecord[] = []
   for (const structure of standing) {
     const owner = ownerOf.get(structure.id) ?? -1
@@ -465,7 +481,103 @@ export function workFarms(
     const harvest = monthWork(structure, record, terrain, land, preset, month, year, seed, writeLand, saltYield)
     rows.push(harvest.record)
   }
-  return { farms: { rows }, feature: land.feature, fertility: land.fertility, soilGain: land.soilGain, changedLand: land.changed }
+  settleAllotment(rows, farms.rows, structures, founding, allotted, idMap)
+  settleFarmSupplies(rows, structures, founding, supplied)
+  const sawpitTools = settleSawpitTools(rows, structures, founding, farms.sawpitTools === true)
+  return { farms: { rows, founding, allotted: [...allotted], supplied: [...supplied], sawpitTools }, feature: land.feature, fertility: land.fertility, soilGain: land.soilGain, changedLand: land.changed }
+}
+
+function remapHeads(ids: readonly number[] | undefined, idMap: Int32Array | null): number[] {
+  if (!ids) return []
+  const next: number[] = []
+  for (const id of ids) {
+    const mapped = idMap && id >= 0 ? (id < idMap.length ? idMap[id] : -1) : id
+    if (mapped >= 0) next.push(mapped)
+  }
+  return next
+}
+
+/** Founding heads receive the pantry once. A later move carries what is left of it. */
+function settleAllotment(
+  rows: FarmRecord[],
+  previous: readonly FarmRecord[],
+  structures: readonly Structure[],
+  founding: readonly number[],
+  allotted: Set<number>,
+  idMap: Int32Array | null,
+) {
+  const kindOf = new Map(structures.map((structure) => [structure.id, structure.kind]))
+  const entitled = new Set(founding)
+  const priorByOwner = new Map<number, FarmRecord>()
+  for (const row of previous) {
+    let owner = row.owner
+    if (idMap && owner >= 0) owner = owner < idMap.length ? idMap[owner] : -1
+    if (owner >= 0) priorByOwner.set(owner, row)
+  }
+  const taken = new Map<number, Partial<Record<Good, number>>>()
+  for (const record of rows) {
+    const kind = kindOf.get(record.structureId)
+    if (!kind || !isHousehold(kind) || record.owner < 0 || !entitled.has(record.owner)) continue
+    if (!allotted.has(record.owner)) {
+      for (const good of GOODS) record.store[good] = (record.store[good] ?? 0) + (HOUSEHOLD_START[good] ?? 0)
+      allotted.add(record.owner)
+      continue
+    }
+    const prior = priorByOwner.get(record.owner)
+    if (!prior || prior.structureId === record.structureId) continue
+    const bag: Partial<Record<Good, number>> = {}
+    for (const good of GOODS) {
+      const start = HOUSEHOLD_START[good] ?? 0
+      if (start <= 0) continue
+      const move = Math.min(prior.store[good] ?? 0, start)
+      if (move <= 0) continue
+      bag[good] = move
+      record.store[good] = (record.store[good] ?? 0) + move
+    }
+    taken.set(prior.structureId, bag)
+  }
+  for (const record of rows) {
+    const bag = taken.get(record.structureId)
+    if (!bag) continue
+    for (const good of GOODS) {
+      const move = bag[good] ?? 0
+      if (move > 0) record.store[good] = Math.max(0, (record.store[good] ?? 0) - move)
+    }
+  }
+}
+
+/** A founding family receives the farm supplies once, on the first farmstead it occupies. Later farmsteads start empty. */
+function settleFarmSupplies(
+  rows: FarmRecord[],
+  structures: readonly Structure[],
+  founding: readonly number[],
+  supplied: Set<number>,
+) {
+  const kindOf = new Map(structures.map((structure) => [structure.id, structure.kind]))
+  const entitled = new Set(founding)
+  for (const record of rows) {
+    if (kindOf.get(record.structureId) !== "farmstead" || record.owner < 0 || !entitled.has(record.owner) || supplied.has(record.owner)) continue
+    for (const good of GOODS) record.store[good] = (record.store[good] ?? 0) + (FARM_START[good] ?? 0)
+    supplied.add(record.owner)
+  }
+}
+
+/** A founding family receives the sawpit tools once. A later family does not. The tools stay on the sawpit. */
+function settleSawpitTools(
+  rows: FarmRecord[],
+  structures: readonly Structure[],
+  founding: readonly number[],
+  granted: boolean,
+): boolean {
+  if (granted) return true
+  const kindOf = new Map(structures.map((structure) => [structure.id, structure.kind]))
+  const entitled = new Set(founding)
+  for (const record of rows) {
+    if (kindOf.get(record.structureId) !== "sawpit" || record.owner < 0 || !entitled.has(record.owner)) continue
+    record.store["iron-tools"] = (record.store["iron-tools"] ?? 0) + SAWPIT_TOOLS
+    return true
+  }
+  return false
 }
 
 function rollRecord(
@@ -548,25 +660,6 @@ function canFoundShop(specialty: ShopSpecialty, cash: number): boolean {
 
 function openingStore(kind: Structure["kind"]): Record<Good, number> {
   const store = emptyStore()
-  if (isHousehold(kind) && kind !== "workshop" && kind !== "shop") {
-    for (const good of GOODS) store[good] += HOUSEHOLD_START[good] ?? 0
-  }
-  if (kind === "trading-post") {
-    for (const good of GOODS) store[good] += BUSINESS_YEAR[good] ?? 0
-  }
-  if (kind === "caravan-house") {
-    store.grain += 500
-    store.leather += 1
-    store["iron-tools"] += 1
-    store["wagon-parts"] += 10
-    store.barrels += 100
-  }
-  if (kind === "farmstead") {
-    store.leather += 10
-    store["iron-parts"] += 10
-    store["iron-tools"] += 10
-  }
-  if (kind === "sawpit") store["iron-tools"] += 10
   if (kind === "market") {
     for (const good of GOODS) {
       const target = SHELF_TARGET[good]

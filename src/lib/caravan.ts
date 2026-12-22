@@ -6,6 +6,7 @@ import { formatTons, GOOD_LABEL, type Farms, type Good } from "@/lib/produce"
 import { Feature } from "@/lib/types"
 import { MONTHLY_HOURS, projectOfOffice, type RoadBook } from "@/lib/roads"
 import { GRAMMAR_HOURS, type GrammarSchool } from "@/lib/grammar"
+import type { WharfHouse } from "@/lib/wharf"
 import { SCHOOL_HOURS, type SchoolHouse } from "@/lib/school"
 import { WORKSHOP_HOURS, type WorkshopSite } from "@/lib/workshop"
 
@@ -13,8 +14,8 @@ import { WORKSHOP_HOURS, type WorkshopSite } from "@/lib/workshop"
 export const CARAVAN_HOURS = 1500
 const YEARLY_HOURS = 1200
 const HIRE_MIN_AGE = 18
-const OUT_ONE = 20
-const OUT_TWO = 30
+/** Outbound tons in the last twelve months before a house may hire. */
+const OUT_HIRE = 10
 
 const BUILD: readonly { good: Good; hundredths: number }[] = [
   { good: "lumber", hundredths: 4000 },
@@ -22,11 +23,11 @@ const BUILD: readonly { good: Good; hundredths: number }[] = [
   { good: "wagon-parts", hundredths: 100 },
 ]
 
-/** One operating year: 4 t of grain, 0.01 t of leather, 0.01 t of tools, 0.1 t of wagon parts, 1 t of barrels, and 3 t of livestock. The livestock is bought, not granted. Family food is not included. Grain burned on the road is charged per ton shipped. */
+/** Starting supplies the house buys: 4 t of grain, 0.1 t of leather, 0.1 t of tools, 0.1 t of wagon parts, 1 t of barrels, and 3 t of livestock. Nothing is granted. Family food is not included. Grain burned on the road is charged per ton shipped. */
 const OPERATING: readonly { good: Good; hundredths: number }[] = [
   { good: "grain", hundredths: 400 },
-  { good: "leather", hundredths: 1 },
-  { good: "iron-tools", hundredths: 1 },
+  { good: "leather", hundredths: 10 },
+  { good: "iron-tools", hundredths: 10 },
   { good: "wagon-parts", hundredths: 10 },
   { good: "barrels", hundredths: 100 },
   { good: "livestock", hundredths: 300 },
@@ -34,12 +35,21 @@ const OPERATING: readonly { good: Good; hundredths: number }[] = [
 
 export type CaravanNeed = { good: Good; hundredths: number }
 
-export type CaravanMonth = { tons: number; linked: boolean }
+export type CaravanMonth = {
+  tons: number
+  linked: boolean
+  /** Tons shipped either way. Older months may omit this and count as the outbound tons. */
+  moved?: number
+  /** Net spread on those tons, after the toll and the grain. */
+  spread?: number
+}
 
 export type CaravanHouse = {
   structureId: number
   spent: number
   needs: CaravanNeed[]
+  /** Starting supplies still to buy. A house saved before this bill treats a missing list as already bought. */
+  supplies?: CaravanNeed[]
   /** Seats the last January decision authorized. Hiring fills these during the year. */
   target: number
   /** Oldest hire first. */
@@ -64,12 +74,12 @@ export function teamsterIds(houses: readonly CaravanHouse[]): Set<number> {
   return ids
 }
 
-/** Dollars the purse must hold besides the land price: labor, construction goods, and one operating year. */
+/** Dollars the purse must hold besides the land price: labor, construction goods, and the starting supplies. */
 export function moveInCash(prices: Partial<Record<Good, number>>, wage: number, feature: Uint8Array, tiles: readonly number[]): number {
   return buildCash(prices, wage, feature, tiles) + priced(prices, OPERATING)
 }
 
-/** Labor and construction goods. The operating year stays out of the founding annuity. */
+/** Labor and construction goods. The starting supplies stay out of the founding annuity. */
 export function buildCash(prices: Partial<Record<Good, number>>, wage: number, feature: Uint8Array, tiles: readonly number[]): number {
   return laborBill(wage, feature, tiles) + priced(prices, BUILD)
 }
@@ -82,14 +92,14 @@ export function caravanGoal(house: CaravanHouse): number {
   return CARAVAN_HOURS + (house.clearHours ?? 0)
 }
 
-/** Tons each way. A sound road is 2 t, plus 1 t for each man. A broken road is 1 t, plus 1 t for each man. */
-export function wayTons(staff: number, linked: boolean): number {
-  const hands = Math.max(0, Math.min(2, staff))
-  return linked ? 2 + hands : 1 + hands
+/** Tons each way. One ton, or two once both teamsters are on the crew. */
+export function wayTons(staff: number): number {
+  return staff >= 2 ? 2 : 1
 }
 
 export function isOpen(house: CaravanHouse): boolean {
-  return house.spent >= caravanGoal(house) && house.needs.every((need) => need.hundredths <= 0)
+  const supplies = house.supplies
+  return house.spent >= caravanGoal(house) && house.needs.every((need) => need.hundredths <= 0) && (supplies === undefined || supplies.every((need) => need.hundredths <= 0))
 }
 
 export type MapEdge = "north" | "east" | "south" | "west"
@@ -159,11 +169,11 @@ export function caravanLines(
   lines.push({ label: "Construction", value: open ? "Open" : left > 0 ? `${left.toLocaleString("en-US")} man-hours left` : "Waiting on materials" })
   if (!open && !house.cleared && house.clearWood > 0) lines.push({ label: "Clearing", value: `${formatTons(house.clearWood)} wood into the pantry` })
   if (!open) {
-    const waiting = house.needs.filter((need) => need.hundredths > 0)
+    const waiting = [...house.needs, ...(house.supplies ?? [])].filter((need) => need.hundredths > 0)
     lines.push({ label: "Materials", value: waiting.length > 0 ? waiting.map((need) => `${formatTons(need.hundredths)} ${GOOD_LABEL[need.good].toLowerCase()}`).join(", ") : "Bought" })
   }
   if (!open) lines.push({ label: "Office", value: house.officeId === null ? "None" : `Office ${house.officeId}` })
-  const tons = wayTons(house.crew.length, linked)
+  const tons = wayTons(house.crew.length)
   lines.push({ label: "Capacity", value: open ? `${tons} t each way` : "None yet" })
   lines.push({ label: "Staff", value: `${house.crew.length} of ${house.target}` })
   lines.push({ label: "Wages", value: `${money(Math.max(0, Math.floor(wage)))} a year, from the owner` })
@@ -182,7 +192,7 @@ export function materialOrders(
   for (const house of houses) {
     const buyer = ownerOf.get(house.structureId)
     if (buyer === undefined) continue
-    for (const need of house.needs) {
+    for (const need of [...house.needs, ...(house.supplies ?? [])]) {
       if (need.hundredths > 0) orders.push({ structureId: house.structureId, buyer, good: need.good, hundredths: need.hundredths })
     }
   }
@@ -197,11 +207,18 @@ export function applyBought(
   return houses.map((house) => {
     const mine = bought.filter((item) => item.structureId === house.structureId && item.taken > 0)
     if (mine.length === 0) return house
-    const needs = house.needs.map((need) => {
-      const taken = mine.filter((item) => item.good === need.good).reduce((sum, item) => sum + item.taken, 0)
-      return taken > 0 ? { ...need, hundredths: Math.max(0, need.hundredths - taken) } : need
-    })
-    return { ...house, needs }
+    const left = new Map<Good, number>()
+    for (const item of mine) left.set(item.good, (left.get(item.good) ?? 0) + item.taken)
+    const take = (need: CaravanNeed): CaravanNeed => {
+      const have = left.get(need.good) ?? 0
+      if (have <= 0 || need.hundredths <= 0) return need
+      const used = Math.min(have, need.hundredths)
+      left.set(need.good, have - used)
+      return { ...need, hundredths: need.hundredths - used }
+    }
+    const needs = house.needs.map(take)
+    const supplies = house.supplies?.map(take)
+    return supplies ? { ...house, needs, supplies } : { ...house, needs }
   })
 }
 
@@ -209,27 +226,23 @@ export function applyBought(
 export function openCaps(
   houses: readonly CaravanHouse[],
   structures: readonly Structure[],
-  book: RoadBook,
-  size: number,
 ): { structureId: number; staff: number; eachWay: number }[] {
   const standing = new Set(structures.filter((structure) => structure.kind === "caravan-house" && !structure.pending && !structure.removing).map((structure) => structure.id))
   const caps: { structureId: number; staff: number; eachWay: number }[] = []
   for (const house of houses) {
     if (!standing.has(house.structureId) || !isOpen(house)) continue
-    const structure = structures.find((item) => item.id === house.structureId)
-    if (!structure) continue
     const staff = house.crew.length
-    caps.push({ structureId: house.structureId, staff, eachWay: wayTons(staff, roadLinked(structure, book, size)) })
+    caps.push({ structureId: house.structureId, staff, eachWay: wayTons(staff) })
   }
   return caps
 }
 
 /**
  * Keep men who still have no house job. In December the owner pays each man
- * the E1 wage. In January, a full year on a sound road sets the seats: 20 t
- * outbound hires the first, 30 t the second. A year under the line that hired
- * a man drops the newest.
- * Open seats are filled every month.
+ * the E1 wage. In January, a full year of at least 10 outbound tons hires both
+ * teamsters when two men can be found and twice the E1 wage is under ten times
+ * last year's average spread. Otherwise the house keeps no crew.
+ * A pair is hired only together, and a house that cannot field both keeps neither.
  */
 export function staffCaravans(
   people: People,
@@ -265,6 +278,7 @@ export function staffCaravans(
       ...house,
       crew,
       needs: house.needs.map((need) => ({ ...need })),
+      supplies: house.supplies?.map((need) => ({ ...need })),
       history: [...house.history],
       clearHours,
       clearWood: house.clearWood ?? 0,
@@ -278,6 +292,7 @@ export function staffCaravans(
       structureId: structure.id,
       spent: 0,
       needs: BUILD.map((item) => ({ ...item })),
+      supplies: OPERATING.map((item) => ({ ...item })),
       target: 0,
       crew: [],
       history: [],
@@ -304,17 +319,23 @@ export function staffCaravans(
         noteOperatingIncome(income, incomeLog, hire.id, yearly, month)
       }
     }
-    if (month === 0 && isOpen(house)) house.target = seats(house.target, house.history)
-    if (house.crew.length > house.target) {
-      const kept = [...house.crew].sort(oldest).slice(0, house.target)
-      for (const hire of house.crew) if (!kept.some((item) => item.id === hire.id)) taken.delete(hire.id)
-      house.crew = kept
-    }
-    while (house.crew.length < house.target) {
-      const id = seekHand(people, taken)
-      if (id < 0) break
-      taken.add(id)
-      house.crew.push({ id, year, month })
+    if (month === 0 && isOpen(house)) house.target = seats(house.history, yearly)
+    if (house.target < 2) {
+      for (const hire of house.crew) taken.delete(hire.id)
+      house.crew = []
+    } else if (house.crew.length < 2) {
+      const hired: Hire[] = []
+      while (house.crew.length + hired.length < 2) {
+        const id = seekHand(people, taken)
+        if (id < 0) break
+        taken.add(id)
+        hired.push({ id, year, month })
+      }
+      if (house.crew.length + hired.length < 2) {
+        for (const hire of house.crew) taken.delete(hire.id)
+        for (const hire of hired) taken.delete(hire.id)
+        house.crew = []
+      } else house.crew = [...house.crew, ...hired]
     }
   }
   return { people: { ...people, wealth, income, incomeLog }, houses: next }
@@ -331,7 +352,7 @@ export function workCaravans(
   structures: readonly Structure[],
   offices: readonly OfficeCrew[],
   book: RoadBook,
-  shipments: readonly { postId: number; way: string }[],
+  shipments: readonly { postId: number; way: string; dollars: number; foreign?: number }[],
   shipping: ReadonlySet<number>,
   size: number,
   sites: readonly WorkshopSite[] = [],
@@ -339,7 +360,9 @@ export function workCaravans(
   feature: Uint8Array = new Uint8Array(),
   schools: readonly SchoolHouse[] = [],
   grammars: readonly GrammarSchool[] = [],
-): { houses: CaravanHouse[]; sites: WorkshopSite[]; schools: SchoolHouse[]; grammars: GrammarSchool[]; farms: Farms; feature: Uint8Array; changedLand: boolean } {
+  haul = 100,
+  wharves: readonly WharfHouse[] = [],
+): { houses: CaravanHouse[]; sites: WorkshopSite[]; schools: SchoolHouse[]; grammars: GrammarSchool[]; farms: Farms; feature: Uint8Array; changedLand: boolean; wharves: WharfHouse[] } {
   const standing = new Map(structures.filter((structure) => structure.kind === "caravan-house" && !structure.pending && !structure.removing).map((structure) => [structure.id, structure]))
   const next = houses
     .filter((house) => standing.has(house.structureId))
@@ -376,8 +399,13 @@ export function workCaravans(
       const clearHours = school.clearHours ?? 0
       return { ...school, headmaster: school.headmaster ? { ...school.headmaster } : null, students: [...school.students], needs: school.needs.map((need) => ({ ...need })), clearHours, clearWood: school.clearWood ?? 0, cleared: school.cleared ?? clearHours === 0 }
     })
-  const jobs: { kind: "caravan" | "workshop" | "school" | "grammar"; structureId: number; spent: number; goal: number; officeId: number | null; hands: number | null }[] = [
+  const wharfStanding = new Map(structures.filter((structure) => structure.kind === "wharf" && !structure.pending && !structure.removing).map((structure) => [structure.id, structure]))
+  const nextWharves = wharves
+    .filter((house) => wharfStanding.has(house.structureId))
+    .map((house) => ({ ...house, needs: house.needs.map((need) => ({ ...need })), crew: [...house.crew], mate: house.mate ? { ...house.mate } : null }))
+  const jobs: { kind: "caravan" | "workshop" | "school" | "grammar" | "wharf"; structureId: number; spent: number; goal: number; officeId: number | null; hands: number | null }[] = [
     ...next.map((house) => ({ kind: "caravan" as const, structureId: house.structureId, spent: house.spent, goal: caravanGoal(house), officeId: house.officeId, hands: null })),
+    ...nextWharves.map((house) => ({ kind: "wharf" as const, structureId: house.structureId, spent: house.spent, goal: house.hours, officeId: house.officeId, hands: null })),
     ...shops.map((site) => ({ kind: "workshop" as const, structureId: site.structureId, spent: site.spent, goal: (site.hours ?? WORKSHOP_HOURS) + (site.clearHours ?? 0), officeId: site.officeId, hands: null })),
     ...nextSchools.map((school) => ({ kind: "school" as const, structureId: school.structureId, spent: school.spent, goal: SCHOOL_HOURS + (school.clearHours ?? 0), officeId: school.officeId, hands: null })),
     ...nextGrammars.map((school) => ({ kind: "grammar" as const, structureId: school.structureId, spent: school.spent, goal: GRAMMAR_HOURS + (school.clearHours ?? 0), officeId: school.officeId, hands: null })),
@@ -454,13 +482,28 @@ export function workCaravans(
       school.cleared = true
     }
   }
+  for (const house of nextWharves) {
+    const job = jobs.find((item) => item.kind === "wharf" && item.structureId === house.structureId)
+    if (!job) continue
+    house.spent = job.spent
+    house.officeId = job.officeId
+  }
   for (const house of next) {
     const structure = standing.get(house.structureId)
     if (!structure || !shipping.has(house.structureId)) continue
-    const tons = shipments.filter((item) => item.postId === house.structureId && item.way === "export").length
-    house.history = [...house.history, { tons, linked: roadLinked(structure, book, size) }].slice(-24)
+    const mine = shipments.filter((item) => item.postId === house.structureId)
+    const tons = mine.filter((item) => item.way === "export").length
+    let spread = 0
+    let moved = 0
+    for (const item of mine) {
+      if (item.foreign === undefined) continue
+      const gap = item.way === "export" ? item.foreign - item.dollars : item.dollars - item.foreign
+      spread += gap - haul
+      moved += 1
+    }
+    house.history = [...house.history, { tons, linked: roadLinked(structure, book, size), moved, spread }].slice(-24)
   }
-  return { houses: next, sites: shops, schools: nextSchools, grammars: nextGrammars, farms: stock, feature: cover, changedLand }
+  return { houses: next, sites: shops, schools: nextSchools, grammars: nextGrammars, farms: stock, feature: cover, changedLand, wharves: nextWharves }
 }
 
 /** The clearing hours are a prefix of the build. Their wood goes into this building's pantry, and the woods become prairie. */
@@ -487,20 +530,24 @@ function grantClearing(
     next[index] = Feature.Prairie
     changedLand = true
   }
-  return { farms: rows === farms.rows ? farms : { rows }, feature: next, changedLand }
+  return { farms: rows === farms.rows ? farms : { ...farms, rows }, feature: next, changedLand }
 }
 
-function seats(current: number, history: readonly CaravanMonth[]): number {
+function seats(history: readonly CaravanMonth[], wage: number): number {
   const year = history.slice(-12)
-  if (year.length < 12 || year.some((month) => !month.linked)) return current
+  if (year.length < 12) return 0
   const tons = year.reduce((sum, month) => sum + month.tons, 0)
-  if (current <= 0) return tons >= OUT_ONE ? 1 : 0
-  if (current === 1) {
-    if (tons >= OUT_TWO) return 2
-    if (tons < OUT_ONE) return 0
-    return 1
+  if (tons < OUT_HIRE) return 0
+  let moved = 0
+  let spread = 0
+  for (const month of year) {
+    moved += month.moved ?? month.tons
+    spread += month.spread ?? 0
   }
-  return tons < OUT_TWO ? 1 : 2
+  if (moved <= 0) return 0
+  const average = spread / moved
+  if (!(2 * Math.max(0, wage) < 10 * average)) return 0
+  return 2
 }
 
 function pickOffice(ready: readonly OfficeCrew[], hours: number): OfficeCrew | null {
@@ -545,10 +592,6 @@ function remap(hire: Hire, idMap: Int32Array | null): Hire | null {
   const id = hire.id < idMap.length ? idMap[hire.id] : -1
   if (id < 0) return null
   return { ...hire, id }
-}
-
-function oldest(a: Hire, b: Hire): number {
-  return a.year - b.year || a.month - b.month || a.id - b.id
 }
 
 function priced(prices: Partial<Record<Good, number>>, items: readonly { good: Good; hundredths: number }[]): number {

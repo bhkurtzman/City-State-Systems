@@ -178,12 +178,11 @@ export const OCCUPATION_LABEL = [
 export type HouseholdHome = {
   id: number
   owner: number
-  kind: "farmstead" | "market" | "trading-post" | "workshop" | "shack" | "caravan-house" | "sawpit" | "shop"
+  kind: "farmstead" | "market" | "workshop" | "shack" | "caravan-house" | "sawpit" | "shop"
 }
 
 const HOME_JOB: Record<HouseholdHome["kind"], number> = {
   farmstead: OCCUPATION.farmer,
-  "trading-post": OCCUPATION.trader,
   "caravan-house": OCCUPATION.trader,
   workshop: OCCUPATION.craftsman,
   sawpit: OCCUPATION.craftsman,
@@ -464,7 +463,6 @@ export function householdHomes(
     if (
       structure.kind !== "farmstead" &&
       structure.kind !== "market" &&
-      structure.kind !== "trading-post" &&
       structure.kind !== "caravan-house" &&
       structure.kind !== "workshop" &&
       structure.kind !== "sawpit" &&
@@ -1049,6 +1047,16 @@ export function foundPeople(
   }
   grantFoundingWealth(people, founderId)
   return { people, epidemic: step.epidemic }
+}
+
+/** Heads of the families present at founding. A later household is not one of these. */
+export function foundingHeads(people: People): number[] {
+  const heads: number[] = []
+  for (let i = 0; i < people.age.length; i++) {
+    if (people.alive[i] === 0 || people.mother[i] >= 0 || people.sex[i] !== Sex.Male) continue
+    heads.push(i)
+  }
+  return heads
 }
 
 /** Town illness. A declaration waits until the following month, then runs for its rolled length. */
