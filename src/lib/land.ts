@@ -133,7 +133,7 @@ export type FoundingOffer = {
  * With a founding table, the wealthiest seeker draws one plot. A market goes
  * first.
  * The draw then covers farms, workshop specialties, shop specialties,
- * and caravan houses. A blank profit scores three years of keep. A measured
+ * caravan houses, and wharves. A blank profit scores three years of keep. A measured
  * profit subtracts one twentieth of that plot's sale and construction. A shop's
  * fill stays a purse test. Trade and a measured specialty under twice one adult's
  * keep stay off the table. A farm does not. A sawpit follows the draw. A shack
@@ -654,7 +654,7 @@ function openingPurse(structure: Structure): number {
 }
 
 function canBuy(wealth: number, quote: Quote, structure: Structure, adultCost: number, year: number, foundedYear: number, extra = 0): boolean {
-  if (structure.kind === "caravan-house") return wealth >= quote.due + extra
+  if (structure.kind === "caravan-house" || structure.kind === "wharf") return wealth >= quote.due + extra
   if (structure.kind === "shop") return Number.isFinite(extra) && wealth >= quote.due + extra + Math.max(0, Math.floor(adultCost))
   if (structure.kind === "workshop") {
     const opening = openingPurse(structure)

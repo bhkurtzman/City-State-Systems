@@ -85,7 +85,7 @@ export function paintRoad(
   structures: readonly Structure[],
   kind: "path" | "bridge" = "path",
 ): RoadBook {
-  let next = book
+  let next = syncRoadBook(book)
   let run: number[] = []
   let carry: number | null = null
   const flush = () => {
@@ -140,12 +140,16 @@ export function eraseRoad(
     drop.add(cell.y * size + cell.x)
   }
   if (drop.size === 0) return book
+  const current = syncRoadBook(book)
   const affected = new Set<number>()
-  for (const tile of book.tiles) if (drop.has(tile.index)) affected.add(tile.projectId)
+  for (const tile of current.tiles) if (drop.has(tile.index)) affected.add(tile.projectId)
+  for (const project of current.projects) {
+    if (project.tiles.some((index) => drop.has(index))) affected.add(project.id)
+  }
   if (affected.size === 0) return book
-  let nextId = book.nextId
+  let nextId = current.nextId
   const projects: RoadProject[] = []
-  for (const project of book.projects) {
+  for (const project of current.projects) {
     if (!affected.has(project.id)) {
       projects.push(project)
       continue
@@ -154,7 +158,7 @@ export function eraseRoad(
     const parts = components(kept, size)
     const hoursOf = (indexes: readonly number[]) =>
       indexes.reduce((sum, index) => {
-        const tile = book.tiles.find((item) => item.index === index)
+        const tile = current.tiles.find((item) => item.index === index)
         return sum + (tile ? Math.max(0, tile.hours - tile.spent) : 0)
       }, 0)
     parts.sort((a, b) => hoursOf(b) - hoursOf(a) || b.length - a.length || a[0] - b[0])
@@ -166,29 +170,36 @@ export function eraseRoad(
       })
     })
   }
-  const live = new Set(projects.map((project) => project.id))
-  const tiles = book.tiles.filter((tile) => !drop.has(tile.index) && live.has(tile.projectId))
-  return assignOffices({ ...book, nextId, projects, tiles }, offices, structures)
+  const owner = new Map<number, number>()
+  for (const project of projects) for (const index of project.tiles) owner.set(index, project.id)
+  const tiles = current.tiles
+    .filter((tile) => !drop.has(tile.index) && owner.has(tile.index))
+    .map((tile) => {
+      const projectId = owner.get(tile.index) as number
+      return tile.projectId === projectId ? tile : { ...tile, projectId }
+    })
+  return assignOffices({ ...current, nextId, projects, tiles }, offices, structures)
 }
 
 /** Offices with a crew take unfinished paths. The soonest finish wins, then the smaller crew. */
 export function assignOffices(book: RoadBook, offices: readonly OfficeCrew[], structures: readonly Structure[]): RoadBook {
+  const synced = syncRoadBook(book)
   const ready = new Map(availableOffices(offices, structures).map((office) => [office.structureId, office]))
-  const projects = book.projects.map((project) => ({ ...project, tiles: [...project.tiles] }))
+  const projects = synced.projects.map((project) => ({ ...project, tiles: [...project.tiles] }))
   for (const project of projects) {
-    if (remaining(book, project) <= 0 || !project.officeId || !ready.has(project.officeId)) project.officeId = null
+    if (remaining(synced, project) <= 0 || !project.officeId || !ready.has(project.officeId)) project.officeId = null
   }
   const busy = () => new Set(projects.map((project) => project.officeId).filter((id): id is number => id !== null))
   for (const project of [...projects].sort((a, b) => a.id - b.id)) {
-    if (project.officeId !== null || remaining(book, project) <= 0) continue
+    if (project.officeId !== null || remaining(synced, project) <= 0) continue
     const taken = busy()
     const choice = pickOffice(
       [...ready.values()].filter((office) => !taken.has(office.structureId)),
-      remaining(book, project),
+      remaining(synced, project),
     )
     project.officeId = choice?.structureId ?? null
   }
-  return { ...book, projects }
+  return { ...synced, projects }
 }
 
 export function projectAt(book: RoadBook, index: number): RoadProject | null {
@@ -210,7 +221,7 @@ export function projectLines(
   pantryWood: number,
   bill: { lumber: number; parts: number; lumberPrice: number; partsPrice: number } = { lumber: 0, parts: 0, lumberPrice: 0, partsPrice: 0 },
 ): PropertyLine[] {
-  const tiles = project.tiles.map((index) => tileAt(book, index)).filter((tile): tile is RoadTile => tile !== null)
+  const tiles = project.tiles.map((index) => tileAt(book, index)).filter((tile): tile is RoadTile => tile != null)
   const total = tiles.reduce((sum, tile) => sum + tile.hours, 0)
   const left = tiles.reduce((sum, tile) => sum + Math.max(0, tile.hours - tile.spent), 0)
   const spent = total - left
@@ -277,7 +288,7 @@ export function supplyOrders(book: RoadBook, farms: Farms, structures: readonly 
     }
     const project = projectOfOffice(book, structure.id)
     if (!project) continue
-    const tiles = project.tiles.map((index) => tileAt(book, index)).filter((tile): tile is RoadTile => tile !== null)
+    const tiles = project.tiles.map((index) => tileAt(book, index)).filter((tile): tile is RoadTile => tile != null)
     const need = tiles.reduce((sum, tile) => sum + (tile.spent >= tile.hours ? 0 : tile.woodNeed), 0)
     const yieldWood = tiles.reduce((sum, tile) => sum + (tile.spent >= tile.hours ? 0 : tile.woodYield), 0)
     const short = need - yieldWood - (row.store.wood ?? 0)
@@ -470,7 +481,8 @@ function absorb(
     for (const index of project.tiles) push(index)
   }
   for (const index of additions) push(index)
-  const moved = book.tiles.map((tile) => (rest.has(tile.projectId) ? { ...tile, projectId: keep } : tile))
+  const claimed = new Set(order)
+  const moved = book.tiles.map((tile) => (claimed.has(tile.index) && tile.projectId !== keep ? { ...tile, projectId: keep } : tile))
   const created = additions.map((index) => makeTile(index, keep, terrain, feature, kind))
   const held = new Map<number, RoadTile>()
   for (const tile of moved) if (tile.projectId === keep) held.set(tile.index, tile)
@@ -572,6 +584,38 @@ function remaining(book: RoadBook, project: RoadProject): number {
 
 function tileAt(book: RoadBook, index: number): RoadTile | undefined {
   return book.tiles.find((tile) => tile.index === index)
+}
+
+/** Keep each tile on the project that lists it, and drop indexes or tiles that no longer match. */
+function syncRoadBook(book: RoadBook): RoadBook {
+  const tilesByIndex = new Map(book.tiles.map((tile) => [tile.index, tile]))
+  const owner = new Map<number, number>()
+  const projects: RoadProject[] = []
+  for (const project of book.projects) {
+    const tiles: number[] = []
+    for (const index of project.tiles) {
+      if (!tilesByIndex.has(index) || owner.has(index)) continue
+      owner.set(index, project.id)
+      tiles.push(index)
+    }
+    if (tiles.length === 0) continue
+    projects.push({ ...project, tiles, officeId: project.officeId })
+  }
+  const live = new Map(projects.map((project) => [project.id, project]))
+  for (const tile of book.tiles) {
+    if (owner.has(tile.index)) continue
+    const project = live.get(tile.projectId)
+    if (!project) continue
+    project.tiles.push(tile.index)
+    owner.set(tile.index, project.id)
+  }
+  const tiles = book.tiles
+    .filter((tile) => owner.has(tile.index))
+    .map((tile) => {
+      const projectId = owner.get(tile.index) as number
+      return tile.projectId === projectId ? tile : { ...tile, projectId }
+    })
+  return { ...book, projects, tiles }
 }
 
 function beside(index: number, size: number): number[] {
